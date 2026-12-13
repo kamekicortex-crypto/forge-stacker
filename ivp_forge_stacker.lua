@@ -1,4 +1,4 @@
--- Forge Stacker 2.7.6 | Umbrella Lua
+-- Forge Stacker 2.7.7 | Umbrella Lua
 -- Оставь одну копию scripts/ivp_forge_stacker.lua. Invoker Pro не требуется.
 -- Настройки и обновления в Heroes → Hero List → Forge Stacker → Main.
 -- Для запуска только по кнопке отключи «Авто-стак форжами (без кнопки)».
@@ -6,7 +6,7 @@
 -- Для работы не нужны отдельная панель биндов, автопауза или IVP Lab.
 local script = {}
 local H, state, ui, K, R = {}, {}, {}, {}, {}
-K.VERSION = "2.7.6"
+K.VERSION = "2.7.7"
 K.REPO = "kamekicortex-crypto/forge-stacker"
 K.FILE = "ivp_forge_stacker.lua"
 
@@ -1962,14 +1962,21 @@ local function double_route(fs,me,mp,f,k,clock,now)
 		end
 	end
 	if not start then return end
-	local wide_east=H.fstack_box_exit(b,b.pos.x,b.pos.y,1,0)>700
+	local east=H.fstack_box_exit(b,b.pos.x,b.pos.y,1,0)
+	local wide_east,short_exit=east>700,false
 	local escape_angles=wide_east and {0,-22.5,-45,22.5,45} or {-22.5,0,-45,22.5,45}
+	-- Prefer the shorter northern edge when the east side is very wide.
+	-- That leaves time to delay the first shot against fast melee packs.
+	if wide_east then escape_angles={112.5,90,0,-22.5,-45,22.5,45} end
 	for _,angle in ipairs(escape_angles) do
 		local dx,dy=math.cos(math.rad(angle)),math.sin(math.rad(angle))
 		local ray=H.fstack_ray(b,dx,dy)
-		if ray.narrow>=650 then
+		if ray.narrow>=650 and (angle<90 or ray.ex+200<east) then
 			local p=double_point(b,dx,dy,ray.ex+ray.narrow-45)
-			if not H.fstack_in_box(a,p) and H.dist2d(p,a.pos)>575 then escape=p break end
+			if not H.fstack_in_box(a,p) and H.dist2d(p,a.pos)>575 then
+				escape,short_exit=p,angle>=90
+				break
+			end
 		end
 	end
 	if not escape then return end
@@ -1983,7 +1990,8 @@ local function double_route(fs,me,mp,f,k,clock,now)
 	local pf=Entity.GetAbsOrigin(f)
 	if not pf or H.dist2d(pf,start)/H.forge_speed(f)>fs.spawn-clock-5.8 then return end
 	H.fstack_dbg("double","solo Radiant: upper camp then ancients")
-	return {f=f,k=k,primary=primary.key,a=a,b=b,start=start,exit=exit,escape=escape,wide_east=wide_east,mode="stage"}
+	return {f=f,k=k,primary=primary.key,a=a,b=b,start=start,exit=exit,escape=escape,
+		wide_east=wide_east,short_exit=short_exit,mode="stage"}
 end
 
 local function double_target(c,p)
@@ -2090,7 +2098,9 @@ function H.tick_double(fs,me,mp,player,f,k,clock,now,atk_sec)
 				local release=double_point({pos=pf},dx,dy,walk*speed)
 				local cross=math.max(0,H.dist2d(release,d.b.pos)-rng-45)/speed
 				first=first-H.clamp((cross-1.45)*0.8,0,melee and 0.75 or 0.40)
-				if d.wide_east then first=first-0.60 end
+				if d.short_exit and melee then
+					first=math.max(first,H.clamp(atk_sec+1.00,54.65,55.15))
+				elseif d.wide_east then first=first-0.60 end
 			end
 		end
 		if left<=60-first+lead then
@@ -2148,25 +2158,27 @@ function H.tick_double(fs,me,mp,player,f,k,clock,now,atk_sec)
 			local goal,duration=sight_step(d.b,pf,speed,left)
 			if goal then d.look,d.look_until=goal,now+duration end
 		end
-		if u then d.look=nil end
 		if not u and not inside and not d.look and gap<85 and not d.peek then
 			-- Keep dragging the first pack along the outside edge if the
 			-- ancients are still hidden. Never stop at an empty second camp.
 			east_edge()
 			gap=H.dist2d(pf,d.exit)
 		end
-		local blind_exit=d.look and (now>=d.look_until or H.dist2d(pf,d.look)<125)
+		local blind_exit=not u and d.look and (now>=d.look_until or H.dist2d(pf,d.look)<125)
 		if H.camp_record(d.b,clock).clear or H.fstack_in_box(d.b,mp) or left<2.3 or blind_exit
 			or (not u and not d.look and gap<75)
 			or (u and lead+1.55>left) then
 			d.mode,d.missed="out",true
 			H.fstack_dbg("cross",string.format("double: keep upper, skip ancients visible=%s d=%.0f gap=%.0f left=%.2f",
 				tostring(u~=nil),u and dist or -1,gap,left))
-		elseif d.look then
-			move(d.look)
-			return true
 		elseif u and ready and (left<=3.80+lead or (rng<510 and left>6.2)) then
+			d.look=nil
 			shoot(u,"ancients",dist)
+			return true
+		elseif d.look then
+			-- Seeing a target is not the same as being in range. Keep
+			-- closing the gap instead of turning back into fog at first sight.
+			move(d.look)
 			return true
 		else
 			if u and dist>rng+155 and gap<70 and not inside then
@@ -2829,7 +2841,11 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 						k,H.dist2d(pf,ctx.pos),duration))
 				end
 			end
-			if g.look and (now>=g.look_until or H.dist2d(pf,g.look)<125 or tta<=0 or fs.fst[f]) then
+			-- The adjusted shot time can be later than the nominal one.
+			-- Keep the revealed camp in view until the shot is ordered.
+			-- The original return deadline still applies whenever vision drops.
+			local leave_blind=g.look and not near_cr and (now>=g.look_until or H.dist2d(pf,g.look)<125 or tta<=0)
+			if g.look and (leave_blind or fs.fst[f]) then
 				g.look,g.wait_spot,fs.ord_at[f]=nil,nil,nil
 			end
 			if g.look then
@@ -2891,7 +2907,14 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 				elseif ctx.radiant_pair and ctx.r_max<=220 and #ctx.creeps<=5 and walk<=2.0 then
 					-- The approach is subtracted below. Keep the impact
 					-- window even if the last step starts outside attack range.
-					delay=H.clamp(60-atk_sec-window,0,1.65)
+					if ctx.radiant_ancients and ctx.exit>700 then
+						-- A small melee group can cross the long edge then
+						-- turn back before :00. Walk and flight are budgeted below.
+						window=H.clamp(crossing+0.65,4.25,4.90)
+					elseif not ctx.radiant_ancients and slowest>=320 and #ctx.creeps<=3 then
+						window=H.clamp(crossing+2.55,4.30,4.85)
+					end
+					delay=H.clamp(60-atk_sec-window,0,1.75)
 				elseif ctx.exit > rng - 50 and walk > 0 then
 					-- The approach is already subtracted from the order time below.
 					-- On long exits an early hit can let the first creeps turn back
@@ -2933,6 +2956,7 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 			else
 				local st = fs.fst[f]
 				if not st then
+					g.look=nil
 					st = { mode = "hit", tries = 0 }
 					if ctx.dire_mid and ui.adapt:Get() and #ctx.creeps<=5 then
 						st.mid_small=true
