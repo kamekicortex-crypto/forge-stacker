@@ -1,4 +1,4 @@
--- Forge Stacker 2.7.3 | Umbrella Lua
+-- Forge Stacker 2.7.4 | Umbrella Lua
 -- Оставь одну копию scripts/ivp_forge_stacker.lua. Invoker Pro не требуется.
 -- Настройки и обновления в Heroes → Hero List → Forge Stacker → Main.
 -- Для запуска только по кнопке отключи «Авто-стак форжами (без кнопки)».
@@ -6,7 +6,7 @@
 -- Для работы не нужны отдельная панель биндов, автопауза или IVP Lab.
 local script = {}
 local H, state, ui, K, R = {}, {}, {}, {}, {}
-K.VERSION = "2.7.3"
+K.VERSION = "2.7.4"
 K.REPO = "kamekicortex-crypto/forge-stacker"
 K.FILE = "ivp_forge_stacker.lua"
 
@@ -61,7 +61,7 @@ local TXT = {
 		ivp_gear_fstack = "Stacker Settings",
 		ivp_fstack_mode = "Key Activation Mode",
 		ivp_fstack_atk_sec = "Hit Second",
-		ivp_fstack_atk_sec_tip = "Base impact time. Adaptive timing can delay the hit by up to 1.65 seconds.",
+		ivp_fstack_atk_sec_tip = "Base impact time. Adaptive timing can delay the hit by up to 2.25 seconds at the Dire mid camp.",
 		ivp_fstack_auto_cast = "Auto Invoke & Cast Forges",
 		ivp_fstack_camp = "Camp Pick",
 		ivp_fstack_own_only = "Stack Only Own Jungle",
@@ -118,7 +118,7 @@ local TXT = {
 		ivp_gear_fstack = "Настройки стакера",
 		ivp_fstack_mode = "Режим кнопки",
 		ivp_fstack_atk_sec = "Секунда удара",
-		ivp_fstack_atk_sec_tip = "Базовая секунда попадания. Адаптация может сдвинуть удар до 1,65 с позже.",
+		ivp_fstack_atk_sec_tip = "Базовая секунда попадания. У мида за Тьму адаптация может сдвинуть удар до 2,25 с позже.",
 		ivp_fstack_auto_cast = "Сам инвокать и кастовать форжей",
 		ivp_fstack_camp = "Выбор кемпа",
 		ivp_fstack_own_only = "Стакать только свой лес",
@@ -2491,6 +2491,11 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 	-- instead of repeatedly ordering the spirit to its current staging point.
 	local function scout_point(ctx, pf, speed)
 		local d = tta > 1.2 and 200 or 80
+		if ctx.dire_mid and tta>0.35 then
+			-- Scout from the lip first. Running through the spawn while
+			-- waiting for vision can trigger aggro before the timed attack.
+			d=math.min(ctx.exit-40,tta>1.25 and 385 or 325)
+		end
 		local p = Vector(ctx.pos.x + ctx.dx * d, ctx.pos.y + ctx.dy * d, ctx.pos.z)
 		if not H.fstack_open(p, 40) then p = ctx.pos end
 		local exit_time = H.dist2d(p, ctx.edge) / speed + 0.7
@@ -2626,12 +2631,12 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 
 			-- Reserve time for the slowest creep to clear the actual exit.
 			-- Early hits on a short exit let the pack return before the spawn.
-			local delay = 0
+			local delay,slowest,crossing = 0,math.huge,0
 			if ui.adapt:Get() and not fs.fst[f] and #ctx.creeps > 0 then
-				local crossing = 0
 				for _, u in ipairs(ctx.creeps) do
 					local up = Entity.GetAbsOrigin(u)
 					local speed_u = H.clamp(NPC.GetMoveSpeed(u) or 300, 180, 480)
+					slowest = math.min(slowest,speed_u)
 					local out = H.fstack_box_exit(ctx, up.x, up.y, ctx.dx, ctx.dy)
 					crossing = math.max(crossing, out / speed_u)
 				end
@@ -2649,6 +2654,17 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 					-- and repeatedly returned at :58.5. Shift the impact later.
 					local window_out = H.clamp(crossing + 1.95, 4.35, 5.25)
 					delay = H.clamp(60 - atk_sec - window_out, 0, 1.65)
+				elseif ctx.dire_mid and walk <= 1.05 and #ctx.creeps<=5 and ctx.r_max>=300 and slowest<300 then
+					-- Slow ranged groups can spend the start of the pull firing
+					-- or rooting the spirit. Leave them a longer crossing window.
+					local window_out=H.clamp(crossing+3.45,5.30,5.65)
+					delay=H.clamp(60-atk_sec-window_out,0,1.45)
+				elseif ctx.dire_mid and walk <= 1.05 and #ctx.creeps<=5 and ctx.r_max<=220 and slowest>=300 then
+					-- The short exit at evil_5 lets a small pack cross early
+					-- and turn back before :00. Time the impact, not the order.
+					local window_out=H.clamp(crossing+2.35,3.85,4.25)
+					if #ctx.creeps>3 then window_out=window_out+0.20 end
+					delay=H.clamp(60-atk_sec-window_out,0,2.25)
 				elseif ctx.dire_mid and walk <= 1.05 then
 					-- The short evil_5 exit often leaves a low-level spirit
 					-- just out of range. Keep the impact adjustment even if
@@ -2698,6 +2714,12 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 				local st = fs.fst[f]
 				if not st then
 					st = { mode = "hit", tries = 0 }
+					if ctx.dire_mid and ui.adapt:Get() and #ctx.creeps<=5 then
+						st.mid_small=true
+						st.run_straight=ctx.run>=550
+						H.fstack_dbg("timing"..k,string.format("mid %d targets=%d slowest=%.0f range=%.0f cross=%.2f delay=%.2f straight=%s",
+							k,#ctx.creeps,slowest==math.huge and 0 or slowest,ctx.r_max,crossing,delay,tostring(st.run_straight)),1)
+					end
 					fs.fst[f] = st
 				end
 				-- Shorten the diagonal if the spirit is unlikely to survive.
@@ -2753,6 +2775,11 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 							local timeout = math.max(1.8, st.impact_wait)
 							if idle then
 								timeout = (walk > 0 and not st.responded) and 0.68 + H.latency() or st.impact_wait
+								-- A dropped, unstarted order needs no flight-time
+								-- allowance. Never interrupt a windup or a live projectile.
+								if st.mid_small and not st.launched_at and not st.responded and not NPC.IsStunned(f) then
+									timeout=math.min(timeout,math.max(0.39,H.shot_lead(f,0)+0.06))
+								end
 							end
 							local in_flight = st.launched_at and now - st.launched_at < lead + 0.12
 							if not tgt_ok or (not in_flight and age >= timeout) then
