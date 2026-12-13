@@ -1,4 +1,4 @@
--- Forge Stacker 2.7.0 | Umbrella Lua
+-- Forge Stacker 2.7.1 | Umbrella Lua
 -- Оставь одну копию scripts/ivp_forge_stacker.lua. Invoker Pro не требуется.
 -- Настройки и обновления в Heroes → Hero List → Forge Stacker → Main.
 -- Для запуска только по кнопке отключи «Авто-стак форжами (без кнопки)».
@@ -6,7 +6,7 @@
 -- Для работы не нужны отдельная панель биндов, автопауза или IVP Lab.
 local script = {}
 local H, state, ui, K, R = {}, {}, {}, {}, {}
-K.VERSION = "2.7.0"
+K.VERSION = "2.7.1"
 K.REPO = "kamekicortex-crypto/forge-stacker"
 K.FILE = "ivp_forge_stacker.lua"
 
@@ -303,8 +303,8 @@ do
 	local function show_notes()
 		local lines={}
 		if Up.release_notes then
-			for line in Up.release_notes:gmatch("[^\r\n]+") do
-				line=line:gsub("^%s*[-*#]*%s*",""):gsub("%c"," ")
+			for raw_line in Up.release_notes:gmatch("[^\r\n]+") do
+				local line=raw_line:gsub("^%s*[-*#]*%s*",""):gsub("%c"," ")
 				if #line>0 then
 					local cut=utf8 and utf8.offset and utf8.offset(line,43)
 					lines[#lines+1]=cut and line:sub(1,cut-1).."…" or line
