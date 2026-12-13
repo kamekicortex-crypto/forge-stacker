@@ -1,4 +1,4 @@
--- Forge Stacker 2.7.4 | Umbrella Lua
+-- Forge Stacker 2.7.5 | Umbrella Lua
 -- Оставь одну копию scripts/ivp_forge_stacker.lua. Invoker Pro не требуется.
 -- Настройки и обновления в Heroes → Hero List → Forge Stacker → Main.
 -- Для запуска только по кнопке отключи «Авто-стак форжами (без кнопки)».
@@ -6,7 +6,7 @@
 -- Для работы не нужны отдельная панель биндов, автопауза или IVP Lab.
 local script = {}
 local H, state, ui, K, R = {}, {}, {}, {}, {}
-K.VERSION = "2.7.4"
+K.VERSION = "2.7.5"
 K.REPO = "kamekicortex-crypto/forge-stacker"
 K.FILE = "ivp_forge_stacker.lua"
 
@@ -88,6 +88,7 @@ local TXT = {
 		ivp_fs_st_first = "Forges: camps spawn at 1:00, first stack at 1:%02d",
 		ivp_fs_st_empty = "Forges: nearby camps are empty until the next spawn",
 		ivp_fs_st_check = "Forges: checking nearby camps",
+		fs_outside = "Forges: no target, staying outside the spawn",
 		ivp_fs_st_route = "Forges: no suitable path to camp",
 		ivp_farm_key_hold = "Hold",
 		ivp_farm_key_toggle = "Toggle",
@@ -145,6 +146,7 @@ local TXT = {
 		ivp_fs_st_first = "Форжи: кемпы появятся в 1:00, первый стак в 1:%02d",
 		ivp_fs_st_empty = "Форжи: ближние кемпы пустые до следующего спавна",
 		ivp_fs_st_check = "Форжи: проверяю кемпы",
+		fs_outside = "Форжи: нет цели, жду за границей кемпа",
 		ivp_fs_st_route = "Форжи: нет подходящего пути к кемпу",
 		ivp_farm_key_hold = "Удержание",
 		ivp_farm_key_toggle = "Переключение",
@@ -572,6 +574,7 @@ end
 local function reset_state()
 	state.my_summons = { forges = {}, at = -10 }
 	state.pull_traces = {}
+	state.exits = {}
 	state.manual_until = setmetatable({}, {__mode="k"})
 	state.orb_lv = { Q = 1, W = 1, E = 1 }
 	state.fstack, state.fstack_on, state.fstack_note = nil, false, nil
@@ -790,7 +793,8 @@ end
 function H.fstack_claim(player, fs, driven, tta, now)
 	for _, f in ipairs(driven) do
 		local st = fs.fst[f]
-		local idle_ok = not st and tta > 0
+		local c=fs.camps[fs.assign[f]]
+		local idle_ok = not st and tta > 0 and c and not H.fstack_in_box(c,Entity.GetAbsOrigin(f))
 		if idle_ok and not NPC.IsRunning(f) and not NPC.IsAttacking(f) and now - (fs.ord_at[f] or -99) >= 2.0 then
 			H.fstack_order(player, f, Enum.UnitOrder.DOTA_UNIT_ORDER_HOLD_POSITION, nil, Entity.GetAbsOrigin(f))
 			fs.ord_at[f] = now
@@ -1541,15 +1545,9 @@ function H.check_routes(fs, me, mp, clock, now, tta, follow)
 				H.fstack_dbg("reroute"..k, string.format("camp %d empty, redirect to (%.0f, %.0f)", k, target.pos.x, target.pos.y))
 			else
 				fs.assign[f], state.reserved[f] = nil, nil
-				-- Cancel the old destination, but do not leave a spirit blocking the next spawn.
-				local g = fs.geo[k]
-				if g and H.fstack_in_box(c, p) then
-					local dist = H.fstack_box_exit(c, c.pos.x, c.pos.y, g.dx, g.dy) + math.min(160, math.max(50, g.run - 30))
-					local dst = Vector(c.pos.x + g.dx * dist, c.pos.y + g.dy * dist, c.pos.z)
-					H.fstack_order(Players.GetLocal(), f, Enum.UnitOrder.DOTA_UNIT_ORDER_MOVE_TO_POSITION, nil, dst)
-				elseif NPC.IsRunning(f) then
-					H.fstack_order(Players.GetLocal(), f, Enum.UnitOrder.DOTA_UNIT_ORDER_HOLD_POSITION, nil, p)
-				end
+				-- Keep the exit independent of the assignment until the unit
+				-- actually clears the box, even if the key is released.
+				state.exits[f]={camp=c,spawn=fs.spawn}
 				H.fstack_dbg("reroute"..k, string.format("camp %d empty, released before checking spare routes", k))
 			end
 		end
@@ -1613,6 +1611,7 @@ function H.assign_forges(fs, forges, ctxs, reach, tta, now)
 			end
 			selected[#selected+1], active[#active+1] = f, k
 			assignments[f], state.reserved[f] = k, now + 0.7
+			state.exits[f]=nil
 		end
 	end
 	fs.assign = assignments
@@ -1676,6 +1675,93 @@ function H.fstack_open(p, r)
 		end
 	end
 	return true
+end
+
+-- Find a short escape from the box, avoiding trees and adjacent camps.
+function H.wait_outside(c,p,avoid)
+	local a=math.atan(p.y-c.pos.y,p.x-c.pos.x)
+	local closest,score=nil,math.huge
+	local function candidate(x,y,extra)
+		local dst=Vector(x,y,H.ground_z(x,y,c.pos.z))
+		if H.fstack_in_box(c,dst) or not H.fstack_open(dst,48) then return end
+		local value=H.dist2d(p,dst)+extra
+		if avoid and H.dist2d(dst,avoid)<125 then value=value+1200 end
+		if value>=score then return end
+		for _,other in ipairs(state.camp_roster or {}) do
+			if H.dist2d(c.pos,other.pos)>250 and H.fstack_in_box(other,dst) then return end
+		end
+		closest,score=dst,value
+	end
+	local b=c.box
+	if b and b.min and b.max then
+		-- The closest perpendicular exit is much shorter than walking
+		-- through the centre of a long or offset rectangle.
+		local x=H.clamp(p.x,b.min.x,b.max.x)
+		local y=H.clamp(p.y,b.min.y,b.max.y)
+		candidate(b.min.x-175,y,0)
+		candidate(b.max.x+175,y,0)
+		candidate(x,b.min.y-175,0)
+		candidate(x,b.max.y+175,0)
+	end
+	local function ring(margin)
+		for i=0,15 do
+			local angle=a+i*math.pi/8
+			local dx,dy=math.cos(angle),math.sin(angle)
+			local dist=H.fstack_box_exit(c,c.pos.x,c.pos.y,dx,dy)+margin
+			candidate(c.pos.x+dx*dist,c.pos.y+dy*dist,10)
+		end
+	end
+	ring(b and 175 or 320)
+	-- A ring of trees may cover the usual waiting distance.
+	if not closest or (avoid and H.dist2d(closest,avoid)<125) then
+		if b then ring(100) end
+		ring(b and 340 or 490)
+	end
+	return closest
+end
+
+-- A clear may be confirmed while a previous move is still in flight.
+-- Recheck the position before releasing control. A new assignment or a
+-- manual order cancels this record immediately.
+function H.tick_exits(me,now)
+	if not next(state.exits) then return end
+	local clock,player=H.dota_clock(now),Players.GetLocal()
+	for f,e in pairs(state.exits) do
+		if clock>=e.spawn or not H.is_my_forge(me,f) or (state.fstack and state.fstack.assign[f]) then
+			state.exits[f]=nil
+		elseif player and now>=(e.next_at or 0) then
+			local p=Entity.GetAbsOrigin(f)
+			e.next_at=now+0.12
+			if p and H.fstack_in_box(e.camp,p) then
+				e.safe_at=nil
+				state.reserved[f]=now+0.5
+				local stalled=false
+				if not e.probe or now-e.probe>=0.42 then
+					stalled=e.pos and H.dist2d(e.pos,p)<30
+					e.probe,e.pos=now,p
+				end
+				if not e.last or stalled or (not NPC.IsRunning(f) and now-e.last>=0.22) then
+					local dst=not stalled and e.dst or H.wait_outside(e.camp,p,e.dst)
+					if dst then
+						H.fstack_order(player,f,Enum.UnitOrder.DOTA_UNIT_ORDER_MOVE_TO_POSITION,nil,dst)
+						e.last,e.dst=now,dst
+						H.fstack_dbg("exit"..e.camp.key,string.format("exit empty (%.0f,%.0f) %.0f units, %.2fs left",
+							e.camp.pos.x,e.camp.pos.y,H.dist2d(p,dst),e.spawn-clock),0.4)
+					end
+				end
+			elseif p then
+				if not e.safe_at then
+					e.safe_at=now
+					e.probe,e.pos=nil,nil
+					if not e.dst and (NPC.IsRunning(f) or NPC.IsAttacking(f)) then
+						H.fstack_order(player,f,Enum.UnitOrder.DOTA_UNIT_ORDER_HOLD_POSITION,nil,p)
+					end
+				elseif now-e.safe_at>0.45 then
+					state.exits[f],state.reserved[f]=nil,nil
+				end
+			end
+		end
+	end
 end
 
 H.FSTACK_RUN_MAX = 1050
@@ -1764,7 +1850,7 @@ function H.fstack_stage_step(ctx, g, pf, dst, now)
 		local b = a + side * step * s
 		local px, py = c.x + math.cos(b)*r, c.y + math.sin(b)*r
 		local p = Vector(px,py,H.ground_z(px,py,c.z))
-		if H.fstack_open(p,55) then
+		if H.fstack_open(p,55) and (#ctx.creeps>0 or not H.fstack_in_box(ctx,p)) then
 			g.detour, g.until_at, g.side = p, now + 1.1, s > 0 and side or -side
 			return p
 		end
@@ -2487,19 +2573,26 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 		st.launched_at, st.anim_at = nil, nil
 		Player.AttackTarget(player, f, cr, false, true, false, K.ID, false)
 	end
-	-- A blind camp may be uphill. Step along the already checked pull line
-	-- instead of repeatedly ordering the spirit to its current staging point.
-	local function scout_point(ctx, pf, speed)
-		local d = tta > 1.2 and 200 or 80
-		if ctx.dire_mid and tta>0.35 then
-			-- Scout from the lip first. Running through the spawn while
-			-- waiting for vision can trigger aggro before the timed attack.
-			d=math.min(ctx.exit-40,tta>1.25 and 385 or 325)
+	local function scout_point(ctx,g,pf)
+		local inside=H.fstack_in_box(ctx,pf)
+		-- Approach along the planned side while there is time to walk
+		-- around the camp. Never cross it to seek vision at attack time.
+		if not inside and not g.wait_spot and tta>3 then
+			local offset=H.clamp((ctx.run or 190)-40,80,150)
+			local dst=Vector(ctx.edge.x+ctx.dx*offset,ctx.edge.y+ctx.dy*offset,ctx.pos.z)
+			if H.fstack_open(dst,48) and not H.fstack_in_box(ctx,dst) then
+				return H.fstack_stage_step(ctx,g,pf,dst,now)
+			end
 		end
-		local p = Vector(ctx.pos.x + ctx.dx * d, ctx.pos.y + ctx.dy * d, ctx.pos.z)
-		if not H.fstack_open(p, 40) then p = ctx.pos end
-		local exit_time = H.dist2d(p, ctx.edge) / speed + 0.7
-		if to_spawn > exit_time + H.dist2d(pf, p) / speed and H.fstack_open(p, 40) then return p end
+		local stuck=inside and g.scout_at and now-g.scout_at>=0.5 and H.dist2d(g.scout_pos,pf)<35
+		if not g.wait_spot or stuck or (inside and not g.was_inside) then
+			g.wait_spot=H.wait_outside(ctx,pf,stuck and g.wait_spot) or ctx.hold
+			g.scout_at,g.scout_pos=now,pf
+		elseif now-g.scout_at>=0.5 then
+			g.scout_at,g.scout_pos=now,pf
+		end
+		g.was_inside=inside
+		return g.wait_spot
 	end
 	-- Do not walk back to a retreating unit. If the returning unit is out of
 	-- reach, tag the nearest member of the same pack to renew group aggro.
@@ -2618,15 +2711,9 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 				spot = approach_point(ctx, Entity.GetAbsOrigin(near_cr), ctx.hold, hit_d)
 			end
 			if not near_cr then
-				local s0 = H.clamp((ctx.run or 190) - 40, 40, 150)
-				spot = Vector(ctx.edge.x + ctx.dx * s0, ctx.edge.y + ctx.dy * s0, ctx.pos.z)
-				if tta <= 3 and not fs.fst[f] then
-					local scout = scout_point(ctx, pf, speed)
-					if scout then spot, g.scouting = scout, true end
-				end
-			elseif g.scouting and dcr <= rng - 20 then
-				-- Do not retreat back into fog as soon as the first target appears.
-				spot = pf
+				spot=scout_point(ctx,g,pf)
+			elseif g.wait_spot then
+				g.wait_spot,g.was_inside=nil,nil
 			end
 
 			-- Reserve time for the slowest creep to clear the actual exit.
@@ -2703,10 +2790,10 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 			end
 			if order_in > 0 and not fs.fst[f] then
 				next_impact = math.min(next_impact or math.huge, hit_in + delay)
-				if not g.scouting then spot = H.fstack_stage_step(ctx, g, pf, spot, now) end
+				if near_cr then spot = H.fstack_stage_step(ctx, g, pf, spot, now) end
 				if H.dist2d(pf, spot) > 60 then
 					move(f, nil, spot, 0.30, 60)
-				elseif (NPC.IsAttacking(f) or NPC.IsRunning(f)) and now - (fs.ord_at[f] or -99) > 0.35 then
+				elseif not H.fstack_in_box(ctx,pf) and (NPC.IsAttacking(f) or NPC.IsRunning(f)) and now - (fs.ord_at[f] or -99) > 0.35 then
 					H.fstack_order(player, f, Enum.UnitOrder.DOTA_UNIT_ORDER_HOLD_POSITION, nil, pf)
 					fs.ord_at[f] = now
 				end
@@ -2743,6 +2830,10 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 						or (hp < 310 and to_spawn <= 2.15) or (dps > 5 and hp / dps < to_spawn + 0.5 and (to_spawn <= 2.5 or hp / dps < 1.5)) then
 						st.kited = true
 					end
+				end
+				if not cr and not st.launched_at and not st.aggro_at and st.mode=="hit" then
+					st.mode,st.blind,st.ord_at,st.target,st.dst="pull",true,nil,nil,nil
+					H.fstack_dbg("missing"..k,"camp "..k.." no target, waiting outside")
 				end
 				if (st.blind or st.late) and cr and to_spawn > walk + lead + 1.15 and not st.kited then
 					st.mode, st.blind, st.late, st.held = "hit", nil, nil, false
@@ -2790,17 +2881,7 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 							end
 						end
 					else
-						if not cr then
-							-- Start backing out while there is still time to turn and
-							-- take a late shot from the edge if vision returns.
-							local scout = to_spawn > 3.7 and scout_point(ctx, pf, speed)
-							if scout then
-								move(f, st, scout, 0.2, 40)
-							else
-								st.mode, st.held, st.blind = "pull", false, true
-								H.fstack_dbg("missing" .. k, "no neutrals visible at pull " .. k)
-							end
-						elseif walk + lead + 1.15 < to_spawn then
+						if cr and walk + lead + 1.15 < to_spawn then
 							st.watch_at = now + walk + H.shot_lead(f, 0) - 0.10
 							st.impact_wait, st.responded = walk + lead + 0.14, false
 							attack(f, st, cr, ctx)
@@ -2811,15 +2892,14 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 						end
 					end
 				elseif (st.blind or st.late) and not st.aggro_at then
-					-- No confirmed pull. Clear the spawn once without kiting an empty camp.
-					if H.fstack_in_box(ctx, pf) then
-						st.exiting = true
-						move(f, st, ctx.hold, 0.2, 35)
-					elseif not st.exiting and not st.held and NPC.IsRunning(f) then
+					local outside=scout_point(ctx,g,pf)
+					if H.fstack_in_box(ctx,pf) or H.dist2d(pf,outside)>60 then
+						move(f,st,outside,0.2,35)
+					elseif not st.held and NPC.IsRunning(f) then
 						H.fstack_order(player, f, Enum.UnitOrder.DOTA_UNIT_ORDER_HOLD_POSITION, nil, pf)
 						fs.ord_at[f], st.held = now, true
 					end
-					fs.status_txt = L("ivp_fs_st_late")
+					fs.status_txt = L(st.blind and "fs_outside" or "ivp_fs_st_late")
 				else
 					if st.mode == "rehit" then
 						local valid = st.target and Entity.IsAlive(st.target) and not Entity.IsDormant(st.target)
@@ -2852,7 +2932,7 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 					end
 				end
 				-- never stand in the box at the spawn check
-				if H.fstack_in_box(ctx, pf) and to_spawn <= H.dist2d(pf, ctx.edge) / H.forge_speed(f) + 0.55 then
+				if not (st.blind or st.late) and H.fstack_in_box(ctx, pf) and to_spawn <= H.dist2d(pf, ctx.edge) / H.forge_speed(f) + 0.55 then
 					st.mode, st.held = "pull", false
 					move(f, st, ctx.hold, 0.1, 30)
 				end
@@ -2931,8 +3011,8 @@ function H.trace_pulls(me, now)
 				if unit then
 					local p = Entity.GetAbsOrigin(unit)
 					local mode = fs and fs.assign[unit] and (t.st and t.st.mode or "waiting") or "released"
-					info = string.format("%s hp=%.0f dist=%.0f run=%s stun=%s", mode, Entity.GetHealth(unit),
-						H.dist2d(c.pos, p), tostring(NPC.IsRunning(unit)), tostring(NPC.IsStunned(unit)))
+					info = string.format("%s hp=%.0f dist=%.0f run=%s stun=%s forge_in_box=%s", mode, Entity.GetHealth(unit),
+						H.dist2d(c.pos, p), tostring(NPC.IsRunning(unit)), tostring(NPC.IsStunned(unit)),tostring(H.fstack_in_box(c,p)))
 				end
 				local n, out, back = 0,0,0
 				for _,u in ipairs(H.neutrals(c.pos, 1750, Entity.GetTeamNum(me))) do
@@ -2981,6 +3061,7 @@ local function update()
 		local fs = state.fstack
 		if not fs or not fs.confirmed or not next(fs.assign) then
 			state.fstack = nil
+			H.tick_exits(me,now)
 			return
 		end
 		if not fs.dead_seen then
@@ -2993,6 +3074,7 @@ local function update()
 	local in_combo = dead or H.ivp_in_combo()
 	H.refresh_my_summons(me, now)
 	H.tick_forge_stack(me, in_combo, now, dead)
+	H.tick_exits(me,now)
 	H.trace_pulls(me, now)
 	if dead then return end
 	if state.invoke_q then
@@ -3027,11 +3109,13 @@ end
 -- summons. Only protect an individually assigned, still owned spirit.
 local function allow_helper_order(data)
 	local fs, f = state.fstack, data.npc
-	if not f or not fs or not fs.confirmed or fs.released or not fs.assign[f] then return true end
+	local exit=f and state.exits and state.exits[f]
+	if not exit and (not f or not fs or not fs.confirmed or fs.released or not fs.assign[f]) then return true end
 	if data.orderIssuer == Enum.PlayerOrderIssuer.DOTA_ORDER_ISSUER_HERO_ONLY then return true end
 	local me = Heroes.GetLocal()
 	if not me or me ~= state.me or NPC.GetUnitName(me) ~= K.HERO_NAME or not H.is_my_forge(me, f) then return true end
 	local now = GameRules.GetGameTime()
+	if exit then return exit.safe_at~=nil or H.dota_clock(now)>=exit.spawn end
 	if now > (state.reserved[f] or -99) or H.dota_clock(now) >= fs.spawn then return true end
 	local k = fs.assign[f]
 	H.fstack_dbg("helper"..k, "camp "..k.." retained spirit during "..tostring(data.identifier).." order", 3)
@@ -3118,6 +3202,10 @@ function script.OnPrepareUnitOrders(data)
 	if #forges > 0 and (not hero_too or id == "") then
 		for _, u in ipairs(forges) do
 			state.fstack_user_at[u] = now
+			if state.exits[u] then
+				state.manual_until[u]=now+math.max(0,state.exits[u].spawn-H.dota_clock(now))+0.85
+				state.exits[u],state.reserved[u]=nil,nil
+			end
 			local fs = state.fstack
 			if fs then
 				if fs.assign[u] then
