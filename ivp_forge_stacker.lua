@@ -1,4 +1,4 @@
--- Forge Stacker 2.7.5 | Umbrella Lua
+-- Forge Stacker 2.7.6 | Umbrella Lua
 -- Оставь одну копию scripts/ivp_forge_stacker.lua. Invoker Pro не требуется.
 -- Настройки и обновления в Heroes → Hero List → Forge Stacker → Main.
 -- Для запуска только по кнопке отключи «Авто-стак форжами (без кнопки)».
@@ -6,7 +6,7 @@
 -- Для работы не нужны отдельная панель биндов, автопауза или IVP Lab.
 local script = {}
 local H, state, ui, K, R = {}, {}, {}, {}, {}
-K.VERSION = "2.7.5"
+K.VERSION = "2.7.6"
 K.REPO = "kamekicortex-crypto/forge-stacker"
 K.FILE = "ivp_forge_stacker.lua"
 
@@ -1891,6 +1891,11 @@ function H.fstack_pull_dir(me, ctx, mp, now, need, camps)
 				end
 			end
 		end
+		if ctx.anchor and ctx.anchor[1]==-5024 then
+			-- The spawner is offset. When both paths are open, avoid an
+			-- extra-long crossing on the eastern side of the ancient camp.
+			q=q-H.clamp((d.ex-530)*0.0007,0,0.27)
+		end
 		local dot = d.dx * bx + d.dy * by
 		-- A slightly narrower near-side exit beats a route through the camp.
 		return q - 0.15 * (1 - dot) - 0.23 * math.max(0, -dot)
@@ -1910,6 +1915,21 @@ end
 local function double_point(c,dx,dy,d)
 	local x,y=c.pos.x+dx*d,c.pos.y+dy*d
 	return Vector(x,y,H.ground_z(x,y,c.pos.z))
+end
+
+-- The eastern lip of good_8 can be over 1000 units from the spawner.
+-- Use one short moving approach for vision, with a verified escape.
+-- The caller turns back before reaching the destination if still blind.
+local function sight_step(c,p,speed,left)
+	local dx,dy,dist=H.norm2d(p.x-c.pos.x,p.y-c.pos.y)
+	if dist<535 or dist>1450 then return end
+	local goal=double_point(c,dx,dy,365)
+	if not H.fstack_open(goal,40) then return end
+	local outside=H.wait_outside(c,goal)
+	if not outside then return end
+	local available=left-H.dist2d(goal,outside)/speed-1.10
+	if available<0.45 then return end
+	return goal,math.min(available,(dist-450)/speed+0.45)
 end
 
 local function double_route(fs,me,mp,f,k,clock,now)
@@ -1942,7 +1962,9 @@ local function double_route(fs,me,mp,f,k,clock,now)
 		end
 	end
 	if not start then return end
-	for _,angle in ipairs({0,-22.5,22.5,-45,45}) do
+	local wide_east=H.fstack_box_exit(b,b.pos.x,b.pos.y,1,0)>700
+	local escape_angles=wide_east and {0,-22.5,-45,22.5,45} or {-22.5,0,-45,22.5,45}
+	for _,angle in ipairs(escape_angles) do
 		local dx,dy=math.cos(math.rad(angle)),math.sin(math.rad(angle))
 		local ray=H.fstack_ray(b,dx,dy)
 		if ray.narrow>=650 then
@@ -1961,7 +1983,7 @@ local function double_route(fs,me,mp,f,k,clock,now)
 	local pf=Entity.GetAbsOrigin(f)
 	if not pf or H.dist2d(pf,start)/H.forge_speed(f)>fs.spawn-clock-5.8 then return end
 	H.fstack_dbg("double","solo Radiant: upper camp then ancients")
-	return {f=f,k=k,primary=primary.key,a=a,b=b,start=start,exit=exit,escape=escape,mode="stage"}
+	return {f=f,k=k,primary=primary.key,a=a,b=b,start=start,exit=exit,escape=escape,wide_east=wide_east,mode="stage"}
 end
 
 local function double_target(c,p)
@@ -2000,20 +2022,39 @@ function H.tick_double(fs,me,mp,player,f,k,clock,now,atk_sec)
 	local pf=Entity.GetAbsOrigin(f)
 	if not pf then return true end
 	local speed,rng=H.forge_speed(f),H.forge_attack_range(me,f)
+	local function east_edge()
+		if d.peek then return end
+		d.peek=true
+		local span=H.fstack_box_exit(d.b,d.b.pos.x,d.b.pos.y,1,0)
+		local p=double_point(d.b,1,0,span+90)
+		if H.fstack_open(p,48) and not H.fstack_in_box(d.a,p) then d.exit=p end
+	end
 	local function move(p)
 		local changed=not d.dst or H.dist2d(d.dst,p)>40
-		if H.dist2d(pf,p)>35 and (changed or (not NPC.IsRunning(f) and now-(fs.ord_at[f] or -99)>0.23)) then
+		local stalled=false
+		if changed or not d.probe_at or now-d.probe_at>=0.39 then
+			stalled=not changed and d.probe and H.dist2d(d.probe,pf)<25
+			d.probe_at,d.probe=now,pf
+		end
+		if stalled and d.mode=="cross" and p==d.exit and H.dist2d(pf,p)>85 and not NPC.IsStunned(f) then
+			d.stalls=(d.stalls or 0)+1
+			if d.stalls>=2 then east_edge() p=d.exit end
+		end
+		if H.dist2d(pf,p)>35 and (changed or stalled or (not NPC.IsRunning(f) and now-(fs.ord_at[f] or -99)>0.22)) then
 			H.fstack_order(player,f,Enum.UnitOrder.DOTA_UNIT_ORDER_MOVE_TO_POSITION,nil,p)
 			fs.ord_at[f],d.dst=now,p
 		end
 	end
-	local function shoot(target,mode,dist)
+	local function shoot(target,mode,dist,retry)
+		d.tries=retry and d.tries+1 or 1
+		d.progress_at,d.best_dist,d.winding=now,dist,false
 		d.mode,d.target,d.ord_at,d.launched_at,d.dst=mode,target,now,nil,nil
 		d.hp=Entity.GetHealth(target)
 		d.deadline=now+math.max(0,dist-rng)/speed+H.shot_lead(f,rng)+0.40
 		fs.ord_at[f],fs.fst[f]=now,d
 		Player.AttackTarget(player,f,target,false,true,false,K.ID,false)
-		H.fstack_dbg(mode,"double "..mode..string.format(" d=%.0f left=%.2f",dist,left))
+		H.fstack_dbg(mode,string.format("double %s %s d=%.0f range=%.0f try=%d left=%.2f",
+			mode,NPC.GetUnitName(target) or "?",dist,rng,d.tries,left),0.18)
 	end
 	if d.mode=="stage" then
 		if not ui.double:Get() or H.fstack_in_box(d.b,mp) or H.camp_record(d.b,clock).clear
@@ -2035,8 +2076,22 @@ function H.tick_double(fs,me,mp,player,f,k,clock,now,atk_sec)
 		-- Fast melee packs can turn home before :00. A short-range spirit
 		-- needs more of that window for the crossing. Reserve time for nets.
 		if ui.adapt:Get() then
-			if net and rng<510 then first=first-1.25
+			if net then
+				-- At full range the spirit can already be leaving when
+				-- the shot lands. A close start needs more time for nets.
+				if rng<400 then first=first-1.25
+				elseif rng<510 and walk==0 then first=first-0.80 end
 			elseif melee then first=math.min(first+(rng<350 and 0.40 or 0.75),55.15) end
+			-- A short-range spirit has to walk into the upper box to fire.
+			-- Budget the crossing and the turn before the second windup.
+			if not net then
+				local target=Entity.GetAbsOrigin(u)
+				local dx,dy=H.norm2d(target.x-pf.x,target.y-pf.y)
+				local release=double_point({pos=pf},dx,dy,walk*speed)
+				local cross=math.max(0,H.dist2d(release,d.b.pos)-rng-45)/speed
+				first=first-H.clamp((cross-1.45)*0.8,0,melee and 0.75 or 0.40)
+				if d.wide_east then first=first-0.60 end
+			end
 		end
 		if left<=60-first+lead then
 			shoot(u,"upper",dist)
@@ -2052,11 +2107,31 @@ function H.tick_double(fs,me,mp,player,f,k,clock,now,atk_sec)
 			d.aggro_at=d.aggro_at or now
 			d.mode=d.mode=="upper" and "cross" or "out"
 			d.ord_at,d.target,d.dst=nil,nil,nil
-		elseif (now>d.deadline and (d.mode=="upper" or left<2.2)) or not valid or left<1.6 then
+			-- Break the first backswing with a real move. An attack from
+			-- 1000+ units away can leave the spirit standing in the upper camp.
+			if d.mode=="cross" then
+				d.cross_at=now
+				move(d.exit)
+				return true
+			end
+		elseif now>d.deadline or not valid or left<1.6 then
 			if d.mode=="upper" then return single("first shot missed") end
 			d.mode,d.ord_at,d.target,d.dst="out",nil,nil,nil
 			d.missed=true
 		else
+			local dist=H.dist2d(pf,Entity.GetAbsOrigin(d.target))
+			local far=dist>rng+60
+			if NPC.IsAttacking(f) and not far then d.winding=true end
+			if dist<d.best_dist-20 then d.progress_at,d.best_dist=now,dist end
+			local waiting=now-d.ord_at>=0.26+H.latency()
+			local stalled=far and now-d.progress_at>=0.30+H.latency()
+			local idle=not NPC.IsRunning(f) and not NPC.IsAttacking(f)
+			-- Retry a silent drop promptly. Do not reset a windup or a
+			-- projectile that may already be travelling without an event.
+			if not d.winding and not NPC.IsStunned(f) and d.tries<3 and waiting and (idle or stalled)
+				and left>math.max(0,dist-rng)/speed+H.shot_lead(f,rng)+1.55 then
+				shoot(d.target,d.mode,dist,true)
+			end
 			return true
 		end
 	end
@@ -2065,14 +2140,43 @@ function H.tick_double(fs,me,mp,player,f,k,clock,now,atk_sec)
 		local u,dist=double_target(d.b,pf)
 		local travel=math.max(0,dist-rng-28)/speed
 		local lead=travel+H.shot_lead(f,math.min(rng,dist))
-		if H.camp_record(d.b,clock).clear or H.fstack_in_box(d.b,mp) or left<2.6
-			or (u and lead+1.65>left) then
+		local inside=H.fstack_in_box(d.a,pf)
+		local ready=not inside and now-d.cross_at>=0.12 and dist<=rng+155
+		local gap=H.dist2d(pf,d.exit)
+		if not u and not inside and not d.looked and left>3.1 and H.dist2d(pf,d.b.pos)<1080 then
+			d.looked=true
+			local goal,duration=sight_step(d.b,pf,speed,left)
+			if goal then d.look,d.look_until=goal,now+duration end
+		end
+		if u then d.look=nil end
+		if not u and not inside and not d.look and gap<85 and not d.peek then
+			-- Keep dragging the first pack along the outside edge if the
+			-- ancients are still hidden. Never stop at an empty second camp.
+			east_edge()
+			gap=H.dist2d(pf,d.exit)
+		end
+		local blind_exit=d.look and (now>=d.look_until or H.dist2d(pf,d.look)<125)
+		if H.camp_record(d.b,clock).clear or H.fstack_in_box(d.b,mp) or left<2.3 or blind_exit
+			or (not u and not d.look and gap<75)
+			or (u and lead+1.55>left) then
 			d.mode,d.missed="out",true
-			H.fstack_dbg("cross","double: keep pulling upper, skip second shot")
-		elseif u and (left<=3.55+lead or (rng<510 and left>6.2)) then
+			H.fstack_dbg("cross",string.format("double: keep upper, skip ancients visible=%s d=%.0f gap=%.0f left=%.2f",
+				tostring(u~=nil),u and dist or -1,gap,left))
+		elseif d.look then
+			move(d.look)
+			return true
+		elseif u and ready and (left<=3.80+lead or (rng<510 and left>6.2)) then
 			shoot(u,"ancients",dist)
 			return true
 		else
+			if u and dist>rng+155 and gap<70 and not inside then
+				-- The camp can be wider than the spirit's attack range.
+				-- Close the remaining gap only while a target is visible.
+				local target=Entity.GetAbsOrigin(u)
+				local dx,dy=H.norm2d(pf.x-target.x,pf.y-target.y)
+				local p=double_point({pos=target},dx,dy,rng+40)
+				if H.fstack_open(p,40) then move(p) return true end
+			end
 			move(d.exit)
 			return true
 		end
@@ -2085,7 +2189,8 @@ function H.tick_double(fs,me,mp,player,f,k,clock,now,atk_sec)
 			local function count(c)
 				local n=0
 				for _,u in ipairs(H.neutrals(c.pos,800,2)) do
-					if H.fstack_in_box(c,Entity.GetAbsOrigin(u)) then n=n+1 end
+					local p=Entity.GetAbsOrigin(u)
+					if p and (c.box and H.farm_point_in_box(p,c.box,0) or not c.box and H.fstack_in_box(c,p)) then n=n+1 end
 				end
 				return n
 			end
@@ -2265,6 +2370,8 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 		ctx.exit = H.fstack_box_exit(ctx, cpos.x, cpos.y, g.dx, g.dy)
 		ctx.dire_mid = fs.team == 3 and c.anchor and c.anchor[1] == 1064 and ctx.exit <= 540
 		ctx.dire_north = fs.team == 3 and c.anchor and c.anchor[1] == 1224
+		ctx.radiant_pair = fs.team==2 and c.anchor and (c.anchor[1]==-4013 or c.anchor[1]==-5024)
+		ctx.radiant_ancients = fs.team==2 and c.anchor and c.anchor[1]==-5024
 		ctx.edge = Vector(cpos.x + g.dx * ctx.exit, cpos.y + g.dy * ctx.exit, cpos.z)
 		ctx.stage = Vector(cpos.x + g.dx * stage_d, cpos.y + g.dy * stage_d, cpos.z)
 		ctxs[k] = ctx
@@ -2710,7 +2817,24 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 			if near_cr and nd > hit_d then
 				spot = approach_point(ctx, Entity.GetAbsOrigin(near_cr), ctx.hold, hit_d)
 			end
-			if not near_cr then
+			-- Time the vision pass to reach firing range just before the order.
+			-- Never treat a missing target in fog as a confirmed clear.
+			if ctx.radiant_pair and not near_cr and not g.looked and not fs.fst[f] and tta>0.35
+				and tta<=H.clamp((H.dist2d(pf,ctx.pos)-450)/speed+0.30,1.15,3.8) then
+				g.looked=true
+				local goal,duration=sight_step(ctx,pf,speed,to_spawn)
+				if goal then
+					g.look,g.look_until,fs.ord_at[f]=goal,now+duration,nil
+					H.fstack_dbg("sight"..k,string.format("camp %d checking vision from %.0f, %.2fs budget",
+						k,H.dist2d(pf,ctx.pos),duration))
+				end
+			end
+			if g.look and (now>=g.look_until or H.dist2d(pf,g.look)<125 or tta<=0 or fs.fst[f]) then
+				g.look,g.wait_spot,fs.ord_at[f]=nil,nil,nil
+			end
+			if g.look then
+				spot=g.look
+			elseif not near_cr then
 				spot=scout_point(ctx,g,pf)
 			elseif g.wait_spot then
 				g.wait_spot,g.was_inside=nil,nil
@@ -2736,7 +2860,12 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 				if #ctx.creeps >= 6 and (Entity.GetHealth(f) <= 400 or #ctx.creeps >= 8) and ctx.r_max <= 300 then
 					delay = math.max(delay, math.min(1.45, 55.8-atk_sec))
 				end
-				if ctx.dire_north and #ctx.creeps <= 3 and ctx.r_max <= 220 and walk <= 1.35 then
+				if ctx.radiant_ancients and #ctx.creeps>=6 and walk<=2.0 then
+					-- The stacked pack turned around on a :53.9 impact.
+					-- Preserve time for slow units without a six-second chase.
+					local window_out=H.clamp(crossing+2.10,4.90,5.15)
+					delay=H.clamp(60-atk_sec-window_out,0,1.35)
+				elseif ctx.dire_north and #ctx.creeps <= 3 and ctx.r_max <= 220 and walk <= 1.35 then
 					-- The melee pair at evil_4 crossed the diagonal by :58
 					-- and repeatedly returned at :58.5. Shift the impact later.
 					local window_out = H.clamp(crossing + 1.95, 4.35, 5.25)
@@ -2759,6 +2888,10 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 					local window_out = H.clamp(crossing + 2.8, 4.65, 5.2)
 					if #ctx.creeps >= 6 then window_out = math.min(window_out, 4.8) end
 					delay = H.clamp(60 - atk_sec - window_out, 0, 1.45)
+				elseif ctx.radiant_pair and ctx.r_max<=220 and #ctx.creeps<=5 and walk<=2.0 then
+					-- The approach is subtracted below. Keep the impact
+					-- window even if the last step starts outside attack range.
+					delay=H.clamp(60-atk_sec-window,0,1.65)
 				elseif ctx.exit > rng - 50 and walk > 0 then
 					-- The approach is already subtracted from the order time below.
 					-- On long exits an early hit can let the first creeps turn back
@@ -2790,7 +2923,7 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 			end
 			if order_in > 0 and not fs.fst[f] then
 				next_impact = math.min(next_impact or math.huge, hit_in + delay)
-				if near_cr then spot = H.fstack_stage_step(ctx, g, pf, spot, now) end
+				if near_cr and not g.look then spot = H.fstack_stage_step(ctx, g, pf, spot, now) end
 				if H.dist2d(pf, spot) > 60 then
 					move(f, nil, spot, 0.30, 60)
 				elseif not H.fstack_in_box(ctx,pf) and (NPC.IsAttacking(f) or NPC.IsRunning(f)) and now - (fs.ord_at[f] or -99) > 0.35 then
@@ -2842,7 +2975,7 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 					any_hit = true
 					if st.ord_at then
 						local tgt_ok = st.target and Entity.IsAlive(st.target) and not Entity.IsDormant(st.target)
-						if camp_aggroed(ctx, st, pf) or (st.launched_at and not tgt_ok) then
+						if camp_aggroed(ctx, st, pf) or (st.launched_at and (not tgt_ok or (ctx.radiant_pair and not cr))) then
 							st.mode, st.ord_at, st.held, st.aggro_at = "pull", nil, false, now
 							local dest = pull_point(ctx, st, pf, k)
 							if dest then move(f, st, dest, 0.13, 30) end
