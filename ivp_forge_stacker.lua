@@ -1,4 +1,4 @@
--- Forge Stacker 2.7.2 | Umbrella Lua
+-- Forge Stacker 2.7.3 | Umbrella Lua
 -- Оставь одну копию scripts/ivp_forge_stacker.lua. Invoker Pro не требуется.
 -- Настройки и обновления в Heroes → Hero List → Forge Stacker → Main.
 -- Для запуска только по кнопке отключи «Авто-стак форжами (без кнопки)».
@@ -6,7 +6,7 @@
 -- Для работы не нужны отдельная панель биндов, автопауза или IVP Lab.
 local script = {}
 local H, state, ui, K, R = {}, {}, {}, {}, {}
-K.VERSION = "2.7.2"
+K.VERSION = "2.7.3"
 K.REPO = "kamekicortex-crypto/forge-stacker"
 K.FILE = "ivp_forge_stacker.lua"
 
@@ -67,6 +67,11 @@ local TXT = {
 		ivp_fstack_own_only = "Stack Only Own Jungle",
 		ivp_fstack_own_only_tip = "Forge stacker (auto and key) ignores enemy jungle camps.",
 		ivp_fstack_multi = "Stack up to three camps",
+		fs_double = "Radiant double stack with one spirit",
+		fs_double_tip = "A lone spirit at the upper camp west of mid also tries to pull the adjacent ancients.",
+		fs_double_stage = "Double stack · upper camp → ancients",
+		fs_double_cross = "Double stack · moving to ancients",
+		fs_double_pull = "Double stack · pulling both camps",
 		ivp_fstack_multi_tip = "Each available spirit gets its own reachable camp. From Radiant mid the left camp has priority. Cursor targeting still chooses the first camp.",
 		ivp_fstack_camp_cursor = "Nearest to Cursor",
 		ivp_fstack_camp_hero = "Nearest to Hero",
@@ -119,6 +124,11 @@ local TXT = {
 		ivp_fstack_own_only = "Стакать только свой лес",
 		ivp_fstack_own_only_tip = "Стакер форжами (авто и по кнопке) не трогает вражеские кемпы.",
 		ivp_fstack_multi = "Стакать до трёх кемпов",
+		fs_double = "Двойной стак одним форжом за Свет",
+		fs_double_tip = "Если один форж идёт на верхний кемп слева от мида, он попытается зацепить и соседних древних.",
+		fs_double_stage = "Дабл · верхний кемп → древние",
+		fs_double_cross = "Дабл · иду к древним",
+		fs_double_pull = "Дабл · увожу оба кемпа",
 		ivp_fstack_multi_tip = "Каждому форжу — отдельный доступный кемп. На миду за Свет приоритет слева. При выборе курсором первый кемп остаётся за курсором.",
 		ivp_fstack_camp_cursor = "Ближайший к курсору",
 		ivp_fstack_camp_hero = "Ближайший к герою",
@@ -262,6 +272,7 @@ do
 	ui.fstack_camp:Icon("\u{f3c5}")
 	ui.fstack_own_only = loc(g:Switch("ivp_fstack_own_only", true, "\u{f3ed}"), "ivp_fstack_own_only", "ivp_fstack_own_only_tip")
 	ui.fstack_multi = loc(g:Switch("ivp_fstack_multi", true, "\u{f24d}"), "ivp_fstack_multi", "ivp_fstack_multi_tip")
+	ui.double = loc(g:Switch("fs_double",true), "fs_double", "fs_double_tip")
 	ui.deny = loc(g:Switch("ivp_fs_deny", true), "ivp_fs_deny")
 	ui.deny_hero = loc(ui.deny:Gear("ivp_fs_deny_rules"):Switch("ivp_fs_deny_hero", true), "ivp_fs_deny_hero")
 	ui.fstack_show = loc(g:Switch("ivp_fstack_show", true, "\u{f05a}"), "ivp_fstack_show")
@@ -1807,7 +1818,199 @@ function H.fstack_pull_dir(me, ctx, mp, now, need, camps)
 	return best.dx, best.dy, best.narrow, best.wide
 end
 
--- Forge stacking, one forge per camp:
+-- The two camps west of Radiant mid share a passage south of good_7
+-- and east of good_8. This route owns one existing assignment, never a
+-- second spirit or a hero order. All other camps use the normal controller.
+local function double_point(c,dx,dy,d)
+	local x,y=c.pos.x+dx*d,c.pos.y+dy*d
+	return Vector(x,y,H.ground_z(x,y,c.pos.z))
+end
+
+local function double_route(fs,me,mp,f,k,clock,now)
+	local primary=fs.camps[k]
+	if fs.team~=2 or not primary.anchor or primary.anchor[3]~=2 or not ui.double:Get() then return end
+	local id=primary.anchor[5]
+	if id~=7 and (id~=8 or not (fs.auto or ui.fstack_camp:Get()==1)) then return end
+	local other
+	for _,camp in ipairs(H.fstack_list_camps()) do
+		local side,kind,anchor=H.camp_side(camp)
+		if side==2 and anchor and anchor[5]==(id==7 and 8 or 7) then
+			camp.side,camp.kind,camp.anchor=side,kind,anchor
+			other=camp
+			break
+		end
+	end
+	if not other or H.dist2d(primary.pos,other.pos)>1800 or H.fstack_in_box(other,mp)
+		or (fs.auto and not ui.wider:Get() and H.dist2d(other.pos,mp)>ui.fstack_auto_range:Get())
+		or not H.fstack_camp_has_creeps(me,other,clock) or other.pending then return end
+	local a,b=id==7 and primary or other,id==7 and other or primary
+	local rng=H.forge_attack_range(me,f)
+	local start,exit,escape
+	for _,angle in ipairs({-112.5,-90,-135,-67.5}) do
+		local dx,dy=math.cos(math.rad(angle)),math.sin(math.rad(angle))
+		local ray=H.fstack_ray(a,dx,dy)
+		if ray.narrow>=300 then
+			local distance=math.max(ray.ex+45,math.min(560,math.max(380,rng-25)))
+			local p=double_point(a,dx,dy,distance)
+			if H.fstack_open(p,45) then start=p break end
+		end
+	end
+	if not start then return end
+	for _,angle in ipairs({0,-22.5,22.5,-45,45}) do
+		local dx,dy=math.cos(math.rad(angle)),math.sin(math.rad(angle))
+		local ray=H.fstack_ray(b,dx,dy)
+		if ray.narrow>=650 then
+			local p=double_point(b,dx,dy,ray.ex+ray.narrow-45)
+			if not H.fstack_in_box(a,p) and H.dist2d(p,a.pos)>575 then escape=p break end
+		end
+	end
+	if not escape then return end
+	for _,angle in ipairs({22.5,45,0}) do
+		local dx,dy=math.cos(math.rad(angle)),math.sin(math.rad(angle))
+		local d=math.max(H.fstack_box_exit(b,b.pos.x,b.pos.y,dx,dy)+55,rng-20)
+		local p=double_point(b,dx,dy,d)
+		if H.fstack_open(p,45) and not H.fstack_in_box(a,p) then exit=p break end
+	end
+	if not exit then return end
+	local pf=Entity.GetAbsOrigin(f)
+	if not pf or H.dist2d(pf,start)/H.forge_speed(f)>fs.spawn-clock-5.8 then return end
+	H.fstack_dbg("double","solo Radiant: upper camp then ancients")
+	return {f=f,k=k,primary=primary.key,a=a,b=b,start=start,exit=exit,escape=escape,mode="stage"}
+end
+
+local function double_target(c,p)
+	local best,d,net,melee=nil,math.huge,false,true
+	for _,u in ipairs(H.neutrals(c.pos,730,2)) do
+		local pos=Entity.GetAbsOrigin(u)
+		if pos and (H.fstack_in_box(c,pos) or H.dist2d(c.pos,pos)<450) and H.belongs_to_camp(u,c) then
+			local r=H.dist2d(p,pos)
+			local name=NPC.GetUnitName(u)
+			if name=="npc_dota_neutral_dark_troll_warlord" or name=="npc_dota_neutral_troll" then net=true end
+			if (NPC.GetAttackRange(u) or 150)>170 or (name and name:find("mud",1,true)) then melee=false end
+			if r<d then best,d=u,r end
+		end
+	end
+	return best,d,net,melee
+end
+
+function H.tick_double(fs,me,mp,player,f,k,clock,now,atk_sec)
+	local left=fs.spawn-clock
+	if fs.no_double or fs.team~=2 or left>17 then return false end
+	local d=fs.double
+	local function single(reason)
+		if d and fs.fst[d.f]==d then fs.fst[d.f]=nil end
+		fs.double,fs.no_double=nil,true
+		if d then H.fstack_dbg("single","solo fallback: "..reason) end
+		return false
+	end
+	if not d then
+		if left<6.2 or fs.fst[f] then return false end
+		d=double_route(fs,me,mp,f,k,clock,now)
+		if not d then return single("unavailable") end
+		fs.double=d
+	elseif f~=d.f or k~=d.k or fs.camps[k].key~=d.primary then
+		return single("assignment changed")
+	end
+	local pf=Entity.GetAbsOrigin(f)
+	if not pf then return true end
+	local speed,rng=H.forge_speed(f),H.forge_attack_range(me,f)
+	local function move(p)
+		local changed=not d.dst or H.dist2d(d.dst,p)>40
+		if H.dist2d(pf,p)>35 and (changed or (not NPC.IsRunning(f) and now-(fs.ord_at[f] or -99)>0.23)) then
+			H.fstack_order(player,f,Enum.UnitOrder.DOTA_UNIT_ORDER_MOVE_TO_POSITION,nil,p)
+			fs.ord_at[f],d.dst=now,p
+		end
+	end
+	local function shoot(target,mode,dist)
+		d.mode,d.target,d.ord_at,d.launched_at,d.dst=mode,target,now,nil,nil
+		d.hp=Entity.GetHealth(target)
+		d.deadline=now+math.max(0,dist-rng)/speed+H.shot_lead(f,rng)+0.40
+		fs.ord_at[f],fs.fst[f]=now,d
+		Player.AttackTarget(player,f,target,false,true,false,K.ID,false)
+		H.fstack_dbg(mode,"double "..mode..string.format(" d=%.0f left=%.2f",dist,left))
+	end
+	if d.mode=="stage" then
+		if not ui.double:Get() or H.fstack_in_box(d.b,mp) or H.camp_record(d.b,clock).clear
+			or H.camp_record(d.a,clock).clear then
+			return single("camp unavailable")
+		end
+		fs.status_txt=L("fs_double_stage")
+		if left>8.5 then move(d.start) return true end
+		local u,dist,net,melee=double_target(d.a,pf)
+		if not u then
+			if left<7.4 then return single("upper camp not visible") end
+			move(d.start)
+			return true
+		end
+		local walk=math.max(0,dist-rng-28)/speed
+		local lead=H.shot_lead(f,math.min(dist,rng))+walk
+		if left<lead+4.5 then return single("late arrival") end
+		local first=H.clamp(atk_sec+0.4,53.8,54.7)
+		-- Fast melee packs can turn home before :00. A short-range spirit
+		-- needs more of that window for the crossing. Reserve time for nets.
+		if ui.adapt:Get() then
+			if net and rng<510 then first=first-1.25
+			elseif melee then first=math.min(first+(rng<350 and 0.40 or 0.75),55.15) end
+		end
+		if left<=60-first+lead then
+			shoot(u,"upper",dist)
+		else
+			move(d.start)
+		end
+		return true
+	end
+	if d.mode=="upper" or d.mode=="ancients" then
+		local valid=d.target and Entity.IsAlive(d.target) and not Entity.IsDormant(d.target)
+		local impact=valid and Entity.GetHealth(d.target)<d.hp and now-d.ord_at>=0.25
+		if d.launched_at or impact then
+			d.aggro_at=d.aggro_at or now
+			d.mode=d.mode=="upper" and "cross" or "out"
+			d.ord_at,d.target,d.dst=nil,nil,nil
+		elseif (now>d.deadline and (d.mode=="upper" or left<2.2)) or not valid or left<1.6 then
+			if d.mode=="upper" then return single("first shot missed") end
+			d.mode,d.ord_at,d.target,d.dst="out",nil,nil,nil
+			d.missed=true
+		else
+			return true
+		end
+	end
+	if d.mode=="cross" then
+		fs.status_txt=L("fs_double_cross")
+		local u,dist=double_target(d.b,pf)
+		local travel=math.max(0,dist-rng-28)/speed
+		local lead=travel+H.shot_lead(f,math.min(rng,dist))
+		if H.camp_record(d.b,clock).clear or H.fstack_in_box(d.b,mp) or left<2.6
+			or (u and lead+1.65>left) then
+			d.mode,d.missed="out",true
+			H.fstack_dbg("cross","double: keep pulling upper, skip second shot")
+		elseif u and (left<=3.55+lead or (rng<510 and left>6.2)) then
+			shoot(u,"ancients",dist)
+			return true
+		else
+			move(d.exit)
+			return true
+		end
+	end
+	if d.mode=="out" then
+		fs.status_txt=L(d.missed and "ivp_fs_st_retreat" or "fs_double_pull")
+		move(d.escape)
+		if left<=0.16 and not d.logged then
+			d.logged=true
+			local function count(c)
+				local n=0
+				for _,u in ipairs(H.neutrals(c.pos,800,2)) do
+					if H.fstack_in_box(c,Entity.GetAbsOrigin(u)) then n=n+1 end
+				end
+				return n
+			end
+			H.fstack_dbg("pair_end",string.format("double: visible inside upper=%d ancients=%d second=%s",
+				count(d.a),count(d.b),tostring(not d.missed)))
+		end
+	end
+	return true
+end
+
+-- Normal stacking, one forge per camp:
 --  wait:  before the hit second the forge stands where it can hit the pack (all creeps close enough to lock on);
 --  hit:   attacks and keeps attacking until the camp really aggroes (creeps start walking at it / HP drops),
 --         so the attack is never cancelled before the projectile leaves;
@@ -2100,6 +2303,7 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 	fs.committed = true
 	-- After the spawn, send survivors out along the open ray once. Do not start a new attack.
 	if to_spawn <= -0.10 then
+		if fs.double and fs.double.mode=="out" then return end
 		if not fs.released then
 			fs.released = true
 			for _, f in ipairs(forges) do
@@ -2135,6 +2339,12 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 		return
 	end
 	fs.confirmed, forges = true, selected
+	if available>1 or #state.my_summons.forges>1 then
+		if fs.double and fs.fst[fs.double.f]==fs.double then fs.fst[fs.double.f]=nil end
+		fs.no_double,fs.double=true,nil
+	elseif n_used==1 and H.tick_double(fs,me,mp,player,forges[1],active[1],clock,now,atk_sec) then
+		return
+	end
 
 
 	-- creeps of each camp (a creep belongs to the nearest stacked camp) and how they move
@@ -2781,7 +2991,8 @@ function script.OnProjectile(data)
 	if st and st.ord_at and st.target == data.target and not st.launched_at then
 		st.launched_at = GameRules.GetGameTime()
 		local k = fs.assign[data.source]
-		if k then H.fstack_dbg("shot" .. k, string.format("camp %d projectile after %.2fs", k, st.launched_at - st.ord_at), 0.4) end
+		if k then H.fstack_dbg("shot" .. k, string.format("%s projectile after %.2fs",
+			fs.double==st and ("double "..st.mode) or ("camp "..k), st.launched_at - st.ord_at), 0.4) end
 	end
 end
 
