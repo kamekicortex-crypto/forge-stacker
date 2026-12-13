@@ -1,4 +1,4 @@
--- Forge Stacker 2.7.1 | Umbrella Lua
+-- Forge Stacker 2.7.2 | Umbrella Lua
 -- Оставь одну копию scripts/ivp_forge_stacker.lua. Invoker Pro не требуется.
 -- Настройки и обновления в Heroes → Hero List → Forge Stacker → Main.
 -- Для запуска только по кнопке отключи «Авто-стак форжами (без кнопки)».
@@ -6,7 +6,7 @@
 -- Для работы не нужны отдельная панель биндов, автопауза или IVP Lab.
 local script = {}
 local H, state, ui, K, R = {}, {}, {}, {}, {}
-K.VERSION = "2.7.1"
+K.VERSION = "2.7.2"
 K.REPO = "kamekicortex-crypto/forge-stacker"
 K.FILE = "ivp_forge_stacker.lua"
 
@@ -82,6 +82,8 @@ local TXT = {
 		ivp_fs_st_hold = "Forges: pulling, %d creeps outside the camp",
 		ivp_fs_st_first = "Forges: camps spawn at 1:00, first stack at 1:%02d",
 		ivp_fs_st_empty = "Forges: nearby camps are empty until the next spawn",
+		ivp_fs_st_check = "Forges: checking nearby camps",
+		ivp_fs_st_route = "Forges: no suitable path to camp",
 		ivp_farm_key_hold = "Hold",
 		ivp_farm_key_toggle = "Toggle",
 		ivp_fstack_show = "Status Under Hero",
@@ -132,6 +134,8 @@ local TXT = {
 		ivp_fs_st_hold = "Форжи: отводят, %d крипов вне кемпа",
 		ivp_fs_st_first = "Форжи: кемпы появятся в 1:00, первый стак в 1:%02d",
 		ivp_fs_st_empty = "Форжи: ближние кемпы пустые до следующего спавна",
+		ivp_fs_st_check = "Форжи: проверяю кемпы",
+		ivp_fs_st_route = "Форжи: нет подходящего пути к кемпу",
 		ivp_farm_key_hold = "Удержание",
 		ivp_farm_key_toggle = "Переключение",
 		ivp_fstack_show = "Статус под героем",
@@ -748,17 +752,22 @@ function H.farm_camp_visibility(camp_pos, camp_box)
 	if camp_box and camp_box.min and camp_box.max then
 		local x0, x1 = camp_box.min.x, camp_box.max.x
 		local y0, y1 = camp_box.min.y, camp_box.max.y
-		local ix0, ix1 = x0 + (x1 - x0) * 0.25, x0 + (x1 - x0) * 0.75
-		local iy0, iy1 = y0 + (y1 - y0) * 0.25, y0 + (y1 - y0) * 0.75
+		local ix0, ix1 = x0 + (x1 - x0) * 0.12, x0 + (x1 - x0) * 0.88
+		local iy0, iy1 = y0 + (y1 - y0) * 0.12, y0 + (y1 - y0) * 0.88
 		pts[1] = Vector(ix0, iy0, H.ground_z(ix0, iy0, camp_pos.z) + 24)
 		pts[2] = Vector(ix1, iy0, H.ground_z(ix1, iy0, camp_pos.z) + 24)
 		pts[3] = Vector(ix0, iy1, H.ground_z(ix0, iy1, camp_pos.z) + 24)
 		pts[4] = Vector(ix1, iy1, H.ground_z(ix1, iy1, camp_pos.z) + 24)
+		local mx,my = (x0+x1)*0.5,(y0+y1)*0.5
+		pts[5] = Vector(mx, iy0, H.ground_z(mx, iy0, camp_pos.z) + 24)
+		pts[6] = Vector(mx, iy1, H.ground_z(mx, iy1, camp_pos.z) + 24)
+		pts[7] = Vector(ix0, my, H.ground_z(ix0, my, camp_pos.z) + 24)
+		pts[8] = Vector(ix1, my, H.ground_z(ix1, my, camp_pos.z) + 24)
 	else
-		pts[1] = Vector(camp_pos.x - 85, camp_pos.y, cz)
-		pts[2] = Vector(camp_pos.x + 85, camp_pos.y, cz)
-		pts[3] = Vector(camp_pos.x, camp_pos.y - 85, cz)
-		pts[4] = Vector(camp_pos.x, camp_pos.y + 85, cz)
+		for i=0,7 do
+			local a=i*math.pi/4
+			pts[i+1]=Vector(camp_pos.x+220*math.cos(a),camp_pos.y+220*math.sin(a),cz)
+		end
 	end
 	for _, pt in ipairs(pts) do
 		if FogOfWar.IsPointVisible(pt) ~= true then return true, false, pt end
@@ -1055,12 +1064,15 @@ end
 function H.neutrals(pos, r, team)
 	local out = {}
 	-- Some clients exclude the neutral team from TEAM_ENEMY.
-	local units = NPCs.InRadius(pos, r, team, Enum.TeamType.TEAM_BOTH or Enum.TeamType.TEAM_ENEMY, false, true)
-	for _, u in ipairs(units or {}) do
+	local scanned,units = pcall(NPCs.InRadius,pos, r, team, Enum.TeamType.TEAM_BOTH or Enum.TeamType.TEAM_ENEMY, false, true)
+	if not scanned or type(units)~="table" then return out,false end
+	local reliable=true
+	for _, u in ipairs(units) do
 		local ok, live = pcall(live_neutral,u)
+		if not ok then reliable=false end
 		if ok and live then out[#out + 1] = u end
 	end
-	return out
+	return out,reliable
 end
 
 -- A neutral from a neighbouring pull can pass through an empty spawn.
@@ -1081,9 +1093,7 @@ function H.camp_record(c, clock)
 	local minute = math.floor(clock / 60)
 	local e = state.camp_memory[key]
 	if not e or e.minute ~= minute then
-		-- An old high IsKnownClear value under fog is not a new clear.
-		local stale = e and e.minute == minute - 1 and e.signal
-		e = {minute=minute,signal=stale,stale=stale}
+		e = {minute=minute}
 		state.camp_memory[key] = e
 	end
 	return e
@@ -1103,25 +1113,41 @@ function H.skip_clear(c, clock, now)
 	H.fstack_dbg("skip"..c.key, string.format("skip (%.0f,%.0f) until %d:00, %s",c.pos.x,c.pos.y,e.minute+1,e.clear))
 end
 
-function H.fstack_camp_has_creeps(me, c, clock, background)
+-- Cross-check a negative radius scan once before abandoning a route.
+-- Only visible, living neutrals count. An unavailable roster proves nothing.
+local function confirm_absence(c,e)
+	local ok,roster=pcall(NPCs.GetAll)
+	if not ok or type(roster)~="table" then return nil end
+	for _,u in ipairs(roster) do
+		local valid,alive=pcall(live_neutral,u)
+		if valid and alive then
+			local pos=Entity.GetAbsOrigin(u)
+			if pos and ((e.units and e.units[u]) or H.dist2d(c.pos,pos)<630
+				or H.farm_point_in_box(pos,c.box,70)) and H.belongs_to_camp(u,c) then
+				return false
+			end
+		end
+	end
+	return true
+end
+
+function H.fstack_camp_has_creeps(me, c, clock, background, on_site)
 	local now = GameRules.GetGameTime()
 	local e = H.camp_record(c,clock)
 	c.visible,c.pending,c.known_live = false,false,false
-	if c.spawner and Camp and type(Camp.IsKnownClear) == "function" then
-		local ok, clear = pcall(Camp.IsKnownClear,c.spawner)
-		if ok and type(clear) == "boolean" then
-			e.signal = clear
-			if not clear then e.stale = nil end
-		end
-	end
 	local center,full = H.farm_camp_visibility(c.pos,c.box)
-	local reported = e.signal and not e.stale
-	-- Fog never erases a confirmed result. Most camps need no entity query.
-	if not background or center or (reported and not e.clear) or e.killed_at then
+	-- Team metadata may describe a previous spawn even on a rising edge.
+	-- Keep an unseen camp eligible until a full observation or tracked deaths.
+	local reliable=false
+	if not background or center or e.killed_at then
 		local live
-		for _,u in ipairs(H.neutrals(c.pos,700,Entity.GetTeamNum(me))) do
+		local units,ok=H.neutrals(c.pos,900,Entity.GetTeamNum(me))
+		reliable=ok==true
+		for _,u in ipairs(units) do
 			local up = Entity.GetAbsOrigin(u)
-			if up and (H.dist2d(c.pos,up)<510 or H.farm_point_in_box(up,c.box,70)) and H.belongs_to_camp(u,c) then
+			if not up then reliable=false end
+			if up and (H.dist2d(c.pos,up)<630 or H.farm_point_in_box(up,c.box,70)
+				or (e.units and e.units[u])) and H.belongs_to_camp(u,c) then
 				live = live or {}
 				live[u] = true
 			end
@@ -1129,25 +1155,47 @@ function H.fstack_camp_has_creeps(me, c, clock, background)
 		if live then
 			e.clear,e.pending_at,e.killed_at,e.noted = nil,nil,nil,nil
 			e.seen = now
-			-- Only a fully observed pack is eligible for last-kill detection.
-			if full then e.units,e.full_at = live,now
-			elseif e.units then for u in pairs(live) do e.units[u]=true end end
+			-- Do not drop a living pack member on a missed scan.
+			if full and reliable then e.units,e.full_at=e.units or {},now end
+			if e.units then for u in pairs(live) do e.units[u]=true end end
 			c.visible,c.empty,c.known_live = true,nil,true
 			return true
 		end
 	end
 	if e.clear then return false end
+	c.empty=nil
 	c.known_live = e.seen ~= nil
-	if clock % 60 < 0.85 then return true end
-	if reported then
-		e.clear = "team clear"
-	elseif e.killed_at and now - e.killed_at >= 0.30 then
+	if clock % 60 < 1.20 then return true end
+	if e.killed_at and now - e.killed_at >= 0.30 and reliable then
 		e.clear = "last tracked neutral killed"
-	elseif full then
-		-- Confirm on two separate observations. Do not equate partial
-		-- vision, zero additional stacks or a missing unit list with a clear.
-		if not e.pending_at or now - e.pending_at > 1.2 then e.pending_at = now end
-		if now - e.pending_at >= 0.18 then e.clear = "empty under vision" end
+	elseif full and reliable then
+		-- Short glimpses and temporarily pulled packs do not prove a clear.
+		local reported=false
+		if c.spawner and Camp and type(Camp.IsKnownClear)=="function" then
+			local ok,clear=pcall(Camp.IsKnownClear,c.spawner)
+			reported=ok and clear==true
+		end
+		if not e.pending_at or now-(e.sample_at or -99)>0.42 then
+			e.pending_at,e.samples,e.sample_at,e.reported=now,1,now,reported
+		elseif now-e.sample_at>=0.10 then
+			e.samples,e.sample_at,e.reported=e.samples+1,now,e.reported and reported
+		end
+		local age=now-e.pending_at
+		local recent=e.seen and now-e.seen<4.5
+		-- An assigned spirit already on site can check the visible camp
+		-- twice and still have time to reach a replacement before the hit.
+		local checked=on_site and not recent and age>=0.18 and e.samples>=2
+		if checked or (e.samples>=3 and ((e.reported and age>=0.35) or (not recent and age>=0.70))) then
+			local absent=confirm_absence(c,e)
+			if absent then
+				e.clear = e.reported and "team clear under vision" or "empty under vision"
+			else
+				e.pending_at=nil
+				if absent==false then e.seen,c.visible,c.known_live=now,true,true end
+			end
+		elseif recent and not e.reported then
+			e.pending_at=nil
+		end
 	else
 		e.pending_at = nil
 	end
@@ -1273,15 +1321,27 @@ function H.fstack_path_len(p, c, now)
 	local pc = state.fstack_paths[key]
 	if pc and math.abs(now - pc.at) < (pc.blocked and 0.8 or 3.0) and H.dist2d(pc.from, p) < 200 then return pc.len,pc.blocked end
 	local len,blocked
-	local okm, npc_map = pcall(GridNav.CreateNpcMap, nil, true)
+	local okm, npc_map = pcall(GridNav.CreateNpcMap, state.me and {state.me} or nil, true)
 	if okm and npc_map then
 		local ok, path = pcall(GridNav.BuildPath, p, c.pos, false, npc_map)
 		pcall(GridNav.ReleaseNpcMap, npc_map)
-		if ok and type(path) == "table" and #path >= 1 and path[#path].x and H.dist2d(path[#path], c.pos) <= 300 then
-			len = H.dist2d(p, path[1]) + H.dist2d(path[#path], c.pos)
-			for i = 2, #path do len = len + H.dist2d(path[i - 1], path[i]) end
-		elseif ok and type(path) == "table" and H.dist2d(p,c.pos)>350 then
-			blocked = true
+		local function measure(points)
+			if type(points)~="table" or #points==0 then return end
+			local a,b=points[1],points[#points]
+			if not a.x or not b.x then return end
+			if H.dist2d(a,c.pos)<H.dist2d(b,c.pos) then a,b=b,a end
+			if H.dist2d(b,c.pos)>300 then return end
+			local distance=H.dist2d(p,a)+H.dist2d(b,c.pos)
+			for i=2,#points do distance=distance+H.dist2d(points[i-1],points[i]) end
+			return distance
+		end
+		if ok then len=measure(path) end
+		if not len and H.dist2d(p,c.pos)>350 then
+			-- A temporary unit standing at the destination can block this
+			-- query. Retry the terrain path before rejecting the route.
+			local valid,terrain=pcall(GridNav.BuildPath,p,c.pos,false)
+			if valid then len=measure(terrain) end
+			blocked=not len and ((ok and type(path)=="table") or (valid and type(terrain)=="table"))
 		end
 	end
 	state.fstack_paths[key] = { from = Vector(p.x, p.y, p.z or 0), len = len, blocked = blocked, at = now }
@@ -1293,7 +1353,7 @@ end
 -- Returns the list (each camp gets walk_d) and how many camps are in range before the empty ones are dropped.
 function H.fstack_pick_camps(me, ref, max_d, clock, now, by_path)
 	local own_only = ui.fstack_own_only == nil or ui.fstack_own_only:Get()
-	local list, n_near, cleared = {}, 0, {}
+	local list, n_near, cleared, pending = {}, 0, {}, 0
 	for _, c in ipairs(H.fstack_list_camps()) do
 		local d = H.dist2d(ref, c.pos)
 		c.side, c.kind, c.anchor = H.camp_side(c)
@@ -1306,6 +1366,8 @@ function H.fstack_pick_camps(me, ref, max_d, clock, now, by_path)
 				list[#list + 1] = c
 			elseif not c.pending then
 				cleared[#cleared+1] = c
+			else
+				pending=pending+1
 			end
 		end
 	end
@@ -1326,7 +1388,7 @@ function H.fstack_pick_camps(me, ref, max_d, clock, now, by_path)
 		end
 		list = out
 	end
-	return list, n_near, cleared
+	return list, n_near, cleared, pending
 end
 
 -- Choose the first camp separately from the other routes. The spirits all
@@ -1345,7 +1407,8 @@ function H.plan_forges(me, mp, ref, follow, auto, multi, clock, now, tta, previo
 	local search = wide and ((multi or mid or dire_mid or not follow) and 5400 or 3200) or radius
 	-- Search the usual area first. Only request paths across the rest
 	-- of the map if there is no suitable primary route.
-	local list, nearby, cleared = H.fstack_pick_camps(me, mp, search, clock, now, true)
+	local list, nearby, cleared, pending = H.fstack_pick_camps(me, mp, search, clock, now, true)
+	local paths=#list
 	local candidates, first, best = {}, nil, math.huge
 	for _, c in ipairs(list) do
 		local x = c.anchor and c.anchor[1]
@@ -1385,8 +1448,8 @@ function H.plan_forges(me, mp, ref, follow, auto, multi, clock, now, tta, previo
 		end
 	end
 	if wide and follow and budget > search and (not first or best >= 30000) then
-		local more, count, misses = H.fstack_pick_camps(me,mp,budget,clock,now,true)
-		nearby,cleared = count,misses
+		local more, count, misses, waiting = H.fstack_pick_camps(me,mp,budget,clock,now,true)
+		nearby,cleared,pending,paths = count,misses,waiting,#more
 		for _,c in ipairs(more) do
 			if c.distance > search and c.walk_d <= budget and H.fstack_has_exit(c,now) then
 				if not first or best >= 30000 then first,best = c,18000+c.score end
@@ -1407,7 +1470,15 @@ function H.plan_forges(me, mp, ref, follow, auto, multi, clock, now, tta, previo
 		end
 	end
 	if skip then H.skip_clear(skip,clock,now) end
-	if not first then return {}, #list > 0 and 0 or nearby end
+	if not first then
+		local why="ivp_fs_st_far"
+		if nearby>0 and #cleared==nearby then why="ivp_fs_st_empty"
+		elseif pending>0 and paths==0 then why="ivp_fs_st_check"
+		elseif nearby>#cleared and paths==0 then why="ivp_fs_st_route" end
+		H.fstack_dbg("search",string.format("(%d,%d) total=%d clear=%d checking=%d routes=%d",
+			math.floor(mp.x),math.floor(mp.y),nearby,#cleared,pending,paths),8)
+		return {}, nearby, why
+	end
 	local plan = {first}
 	table.sort(candidates, function(a,b) return a.extra_score < b.extra_score end)
 	for _, c in ipairs(candidates) do
@@ -1435,7 +1506,7 @@ function H.check_routes(fs, me, mp, clock, now, tta, follow)
 		-- Never release a spirit that has already started pulling a pack out of view.
 		local before_hit = not st or not (st.aggro_at or st.ord_at or st.launched_at)
 		local manual = now - (state.fstack_user_at[f] or -99) < (fs.auto and 12 or 5)
-		if p and not manual and before_hit and not H.fstack_camp_has_creeps(me, c, clock) then
+		if p and not manual and before_hit and not H.fstack_camp_has_creeps(me,c,clock,false,H.dist2d(p,c.pos)<=550) then
 			H.skip_clear(c,clock,now)
 			local radius = (tta - 0.35) * H.forge_speed(f) / 1.12
 			local choices = follow and radius > 0 and H.fstack_pick_camps(me, p, radius, clock, now, true) or {}
@@ -1839,10 +1910,10 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 		if now - state.fstack_pick_at < 0.30 then return end
 		state.fstack_pick_at = now
 		local ref = follow and mp or (Input.GetWorldCursorPos() or mp)
-		local picked, n_near = H.plan_forges(me, mp, ref, follow, auto, multi, clock, now, tta, fs and fs.camps[1])
+		local picked, _, reason = H.plan_forges(me, mp, ref, follow, auto, multi, clock, now, tta, fs and fs.camps[1])
 		if #picked == 0 then
 			state.fstack = nil
-			local message = n_near > 0 and L("ivp_fs_st_empty") or L("ivp_fs_st_far")
+			local message = L(reason or "ivp_fs_st_far")
 			H.fstack_note(message)
 			H.fstack_dbg("empty", message, 8)
 			return
@@ -2055,7 +2126,14 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 		H.fstack_dbg("seen", string.format("%d available spirits, %d assigned, %d candidate camps, %.1fs until impact",
 			available, n_used, #ctxs, hit_in), 0.1)
 	end
-	if n_used == 0 then fs.status_txt = L(fs.camps[1].empty and "ivp_fs_st_empty" or "ivp_fs_st_late") return end
+	if n_used == 0 then
+		local all_clear=true
+		for _,c in ipairs(fs.camps) do
+			if not H.camp_record(c,clock).clear then all_clear=false break end
+		end
+		fs.status_txt=L(all_clear and "ivp_fs_st_empty" or "ivp_fs_st_late")
+		return
+	end
 	fs.confirmed, forges = true, selected
 
 
