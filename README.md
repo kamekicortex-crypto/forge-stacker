@@ -6,7 +6,11 @@
 
 1. Скачай [ivp_forge_stacker.lua](https://github.com/kamekicortex-crypto/forge-stacker/releases/latest/download/ivp_forge_stacker.lua).
 2. Оставь в папке `scripts` одну копию файла с этим именем.
-3. Перезагрузи Lua в Umbrella и открой **Heroes → Hero List → Forge Stacker → Main**.
+3. Перезагрузи Lua в Umbrella и открой **Общее → Forge Stacker** (в английском интерфейсе **General → Main → Forge Stacker**). Настройки доступны до выбора героя.
+
+Если фильтр героев скрывает стакер, открой **Общее** по значку глобуса и найди **Forge Stacker** по названию. Прежний путь **Heroes → Hero List → Forge Stacker → Main** работает с тем же биндом и настройками. На старых сборках в разделе «Общее» может отображаться кнопка «Открыть настройки».
+
+Если скрипта нет в обоих разделах, проверь, что в папке `scripts` находится сам файл `ivp_forge_stacker.lua` без расширения `.txt`. После перезагрузки в `debug.log` появится строка `[Forge Stacker] loaded` с версией и списком доступных разделов. Для первого перехода со старой версии можно скачать файл по ссылке выше и заменить старую копию.
 
 ## Управление
 

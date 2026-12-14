@@ -1,12 +1,12 @@
--- Forge Stacker 2.7.8 | Umbrella Lua
+-- Forge Stacker 2.8.0 | Umbrella Lua
 -- Оставь одну копию scripts/ivp_forge_stacker.lua. Invoker Pro не требуется.
--- Настройки и обновления в Heroes → Hero List → Forge Stacker → Main.
+-- Настройки и обновления в General → Forge Stacker и Heroes → Hero List → Forge Stacker.
 -- Для запуска только по кнопке отключи «Авто-стак форжами (без кнопки)».
 -- После выключения кнопки назначенные форжи доводят стак до :00. Ручной приказ отменяет задание форжу.
 -- Для работы не нужны отдельная панель биндов, автопауза или IVP Lab.
 local script = {}
 local H, state, ui, K, R = {}, {}, {}, {}, {}
-K.VERSION = "2.7.8"
+K.VERSION = "2.8.0"
 K.REPO = "kamekicortex-crypto/forge-stacker"
 K.FILE = "ivp_forge_stacker.lua"
 
@@ -234,11 +234,15 @@ local function migrate_menu()
 	copy(ui.deny_hero,"ivp_fs_deny/ivp_fs_deny_rules/ivp_fs_deny_hero")
 end
 
-do
-	local tab = Menu.Create("Heroes", "Hero List", "Forge Stacker")
+-- Keep the original widget paths for saved profiles, the bind panel and lab.
+-- The General page edits these same values even when the hero list is filtered.
+local function build_controls(ui, root, section)
+	local tab = assert(Menu.Create(root, section, "Forge Stacker"))
+	pcall(function() tab:Icon("\u{f06d}") end)
 	local page = tab:Create("Main")
 	ui.page = page
 	local g = loc(page:Create("ivp_group_tools", Enum.GroupSide.Left), "ivp_group_tools")
+	pcall(function() g:SearchHidden(false) end)
 	ui.fstack_auto = loc(g:Switch("ivp_fstack_auto", true, "\u{f1e2}"), "ivp_fstack_auto", "ivp_fstack_auto_tip")
 	local g_fsa = loc(ui.fstack_auto:Gear("ivp_gear_fstack_auto"), "ivp_gear_fstack_auto")
 	ui.fstack_auto_range = loc(g_fsa:Slider("ivp_fstack_auto_range", 600, 3000, 1600, "%d"), "ivp_fstack_auto_range", "ivp_fstack_auto_range_tip")
@@ -267,7 +271,58 @@ do
 	ui.deny = loc(g:Switch("ivp_fs_deny", true), "ivp_fs_deny")
 	ui.deny_hero = loc(ui.deny:Gear("ivp_fs_deny_rules"):Switch("ivp_fs_deny_hero", true), "ivp_fs_deny_hero")
 	ui.fstack_show = loc(g:Switch("ivp_fstack_show", true, "\u{f05a}"), "ivp_fstack_show")
+end
+
+local function link_setting(original, edit, bind)
+	local copying=false
+	local function copy(from,to)
+		if copying then return end
+		copying=true
+		local ok,err=pcall(function()
+			local value=from:Get()
+			if bind then
+				local second=from:Get(1)
+				if value~=to:Get() or second~=to:Get(1) then to:Set(value,second) end
+			elseif value~=to:Get() then to:Set(value) end
+		end)
+		copying=false
+		if not ok and Log and Log.Write then Log.Write("[Forge Stacker] menu sync "..tostring(err)) end
+	end
+	copy(original,edit)
+	original:SetCallback(function() copy(original,edit) end,false)
+	edit:SetCallback(function() copy(edit,original) end,false)
+end
+
+do
+	local ok,err=pcall(build_controls,ui,"Heroes","Hero List")
+	if not ok then
+		if Log and Log.Write then Log.Write("[Forge Stacker] hero menu "..tostring(err)) end
+		build_controls(ui,"General","Main")
+		R.generalOnly=true
+	end
 	pcall(migrate_menu)
+	if ok then
+		local function general()
+			if not ui.fstack_auto.SetCallback or not ui.forge_stack_key.SetCallback then
+				local page=Menu.Create("General","Main","Forge Stacker"):Create("Main")
+				local g=page:Create("Forge Stacker",Enum.GroupSide.Left)
+				g:Button(R.lang=="ru" and "Открыть настройки" or "Open settings",function()
+					ui.fstack_auto:Open()
+				end)
+				R.shortcut=true
+				return
+			end
+			local edit={}
+			build_controls(edit,"General","Main")
+			pcall(function() edit.forge_stack_key:ShowInBindIsland(false) end)
+			for key,w in pairs(edit) do
+				if key~="page" then link_setting(ui[key],w,key=="forge_stack_key") end
+			end
+			R.general=edit
+		end
+		local visible,reason=pcall(general)
+		if not visible and Log and Log.Write then Log.Write("[Forge Stacker] General unavailable "..tostring(reason)) end
+	end
 end
 
 -- Public releases. The only writable target is the installed copy of this
@@ -306,7 +361,8 @@ do
 		local ok=pcall(function() w:ForceLocalization(text) end)
 		if not ok or dynamic then pcall(function() w:Name(text) end) end
 	end
-	local function show_notes()
+	local views={}
+	local function show_notes(view)
 		local lines={}
 		if Up.release_notes then
 			for raw_line in Up.release_notes:gmatch("[^\r\n]+") do
@@ -319,9 +375,9 @@ do
 			end
 		end
 		if #lines==0 then lines={tr("info1"),tr("info2"),tr("info3")} end
-		for i,w in ipairs(Up.lines or {}) do
-			if Up.expanded and lines[i] then name(w,lines[i],true) end
-			pcall(function() w:Visible(Up.expanded==true and lines[i]~=nil) end)
+		for i,w in ipairs(view.lines or {}) do
+			if view.expanded and lines[i] then name(w,lines[i],true) end
+			pcall(function() w:Visible(view.expanded==true and lines[i]~=nil) end)
 		end
 	end
 	function Up.render()
@@ -330,31 +386,34 @@ do
 		if Up.target and (Up.status=="found" or Up.status=="deferred" or Up.status=="installed") then
 			text = text.."  v"..Up.target.version
 		end
-		name(Up.label,text,true)
-		show_notes()
-		pcall(function() Up.check:Disabled(Up.busy or Up.installed or false) end)
-		pcall(function() Up.install:Disabled(Up.busy or Up.installed or false) end)
-		pcall(function() Up.reload:Disabled(Up.busy or false) end)
-		pcall(function() Up.reload:Visible(Up.installed==true) end)
+		for _,view in ipairs(views) do
+			name(view.label,text,true)
+			show_notes(view)
+			pcall(function() view.check:Disabled(Up.busy or Up.installed or false) end)
+			pcall(function() view.install:Disabled(Up.busy or Up.installed or false) end)
+			pcall(function() view.reload:Disabled(Up.busy or false) end)
+			pcall(function() view.reload:Visible(Up.installed==true) end)
+		end
 	end
 	function Up.localize()
-		if not Up.mode then return end
-		name(Up.group,tr("group"))
-		name(Up.check,tr("check"))
-		name(Up.install,tr("install"))
-		name(Up.notes,tr("notes"))
-		name(Up.reload,tr("reload"))
-		name(Up.mode,tr("mode"))
-		if Up.language and Up.language~=R.lang then
-			pcall(function()
-				local selected=Up.mode:Get()
-				Up.mode:Update({tr("ask"),tr("auto"),tr("off")})
-				if Up.mode:Get()~=selected then Up.mode:Set(selected) end
-			end)
+		for _,view in ipairs(views) do
+			name(view.group,tr("group"))
+			name(view.check,tr("check"))
+			name(view.install,tr("install"))
+			name(view.notes,tr("notes"))
+			name(view.reload,tr("reload"))
+			name(view.mode,tr("mode"))
+			if view.language and view.language~=R.lang then
+				pcall(function()
+					local selected=view.mode:Get()
+					view.mode:Update({tr("ask"),tr("auto"),tr("off")})
+					if view.mode:Get()~=selected then view.mode:Set(selected) end
+				end)
+			end
+			view.language=R.lang
+			pcall(function() view.mode:ToolTip(tr("tip")) end)
+			pcall(function() view.reload:ToolTip(tr("reload_tip")) end)
 		end
-		Up.language=R.lang
-		pcall(function() Up.mode:ToolTip(tr("tip")) end)
-		pcall(function() Up.reload:ToolTip(tr("reload_tip")) end)
 		Up.render()
 	end
 	local function finish(key)
@@ -531,31 +590,34 @@ do
 		end
 		if Up.status=="deferred" and not Up.busy and not in_match() then download(true) end
 	end
-	local function build()
-		if not ui.page then return end
-		local g=ui.page:Create("Forge Releases",Enum.GroupSide.Right)
+	local function build(view,page)
+		if not page then return end
+		local g=page:Create("Forge Releases",Enum.GroupSide.Right)
 		if not g.Button or not g.Label then return end
-		Up.group=g
-		Up.mode=g:Combo("Forge Update Mode",{tr("ask"),tr("auto"),tr("off")},1)
-		Up.label=g:Label("Forge Release Status","\u{f05a}")
-		Up.check=g:Button("Forge Check",function() Up.run(false,false) end)
-		Up.notes=g:Button("Forge Notes",function() Up.expanded=not Up.expanded show_notes() end)
-		Up.lines={}
-		for i=1,3 do Up.lines[i]=g:Label("Forge note "..i) end
-		Up.install=g:Button("Forge Install",function() Up.run(true,false) end)
-		Up.reload=g:Button("Forge Reload",function()
+		view.group=g
+		view.mode=g:Combo("Forge Update Mode",{tr("ask"),tr("auto"),tr("off")},1)
+		view.label=g:Label("Forge Release Status","\u{f05a}")
+		view.check=g:Button("Forge Check",function() Up.run(false,false) end)
+		view.notes=g:Button("Forge Notes",function() view.expanded=not view.expanded show_notes(view) end)
+		view.lines={}
+		for i=1,3 do view.lines[i]=g:Label("Forge note "..i) end
+		view.install=g:Button("Forge Install",function() Up.run(true,false) end)
+		view.reload=g:Button("Forge Reload",function()
 			if not Up.busy and Engine and Engine.ReloadScriptSystem then Engine.ReloadScriptSystem() end
 		end)
 		pcall(function()
-			Up.mode:Icon("\u{f021}")
-			Up.check:Icon("\u{f019}")
-			Up.notes:Icon("\u{f15c}")
-			Up.install:Icon("\u{f0ab}")
-			Up.reload:Icon("\u{f2f1}")
+			view.mode:Icon("\u{f021}")
+			view.check:Icon("\u{f019}")
+			view.notes:Icon("\u{f15c}")
+			view.install:Icon("\u{f0ab}")
+			view.reload:Icon("\u{f2f1}")
 		end)
+		if view~=Up then link_setting(Up.mode,view.mode,false) end
+		views[#views+1]=view
 		Up.localize()
 	end
-	local ok,err=pcall(build)
+	local ok,err=pcall(build,Up,ui.page)
+	if ok and R.general and Up.mode then ok,err=pcall(build,{},R.general.page) end
 	if not ok and Log and Log.Write then Log.Write("[Forge Stacker] menu "..tostring(err)) end
 end
 
@@ -919,6 +981,7 @@ function H.sync_forge_bind(me)
 			if b.Disabled then b:Disabled(mode == "other") end
 			if not invoker and b.SetToggled then b:SetToggled(false) end
 		end
+		if R.general then pcall(function() R.general.forge_stack_key:Disabled(mode=="other") end) end
 		R.bind_hero = mode
 		if not invoker then H.clear_binds_panel_status() end
 	end
@@ -2402,6 +2465,8 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 		st.ord_at, st.target, st.dst, st.held = now, cr, nil, false
 		st.hp0, st.attacking = snap_hp(ctx)
 		st.launched_at, st.anim_at = nil, nil
+		st.approach_d = H.dist2d(Entity.GetAbsOrigin(f), Entity.GetAbsOrigin(cr))
+		st.progress_at, st.windup = now, false
 		Player.AttackTarget(player, f, cr, false, true, false, K.ID, false)
 	end
 	local function scout_point(ctx,g,pf)
@@ -2616,6 +2681,12 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 					local window_out = H.clamp(crossing + 2.8, 4.65, 5.2)
 					if #ctx.creeps >= 6 then window_out = math.min(window_out, 4.8) end
 					delay = H.clamp(60 - atk_sec - window_out, 0, 1.45)
+				elseif ctx.radiant_pair and not ctx.radiant_ancients and ctx.r_max>=300
+					and slowest>=310 and #ctx.creeps<=3 and walk<=2.0 then
+					-- The melee escorts of a fast ranged pack can turn back
+					-- early. Slow ranged packs still need the full crossing time.
+					window = H.clamp(crossing + 2.45, 4.30, 5.20)
+					delay = H.clamp(60 - atk_sec - window, 0, 1.55)
 				elseif ctx.radiant_pair and ctx.r_max<=220 and #ctx.creeps<=5 and walk<=2.0 then
 					-- The approach is subtracted below. Keep the impact
 					-- window even if the last step starts outside attack range.
@@ -2720,15 +2791,19 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 							-- An accepted order is not a shot. Retry a dropped one while
 							-- idle, giving the windup and any in-flight shot time to land.
 							local age = now - st.ord_at
-							local idle = not NPC.IsRunning(f) and not NPC.IsAttacking(f)
+							local running, attacking = NPC.IsRunning(f), NPC.IsAttacking(f)
+							local idle = not running and not attacking
+							if attacking then st.windup = true end
 							-- Use projectile travel to leave the reach of a ranged pack.
 							-- If launch events are unavailable, wait out a full observed
 							-- attack point. An order by itself never triggers this move.
-							if (st.launched_at or ctx.r_max >= 350) and tgt_ok and not st.dst then
-								if NPC.IsAttacking(f) then st.anim_at = st.anim_at or now else st.anim_at = nil end
+							if (st.launched_at or ctx.r_max >= 350 or (ctx.radiant_pair and rng <= 400)) and tgt_ok then
+								if attacking then st.anim_at = st.anim_at or now else st.anim_at = nil end
 								if st.launched_at or (st.anim_at and now >= st.watch_at and now - st.anim_at >= H.shot_lead(f, 0) - H.latency()) then
-									local dest = pull_point(ctx, st, pf, k)
-									if dest then move(f, st, dest, 0.13, 30) end
+									-- A lost first move can leave a short-range spirit
+									-- in the camp until impact. Retry the same exit.
+									local dest = st.dst or pull_point(ctx, st, pf, k)
+									if dest then move(f, st, dest, 0.12, 30) end
 								end
 							end
 							if not idle then st.responded = true end
@@ -2739,6 +2814,20 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 								-- allowance. Never interrupt a windup or a live projectile.
 								if st.mid_small and not st.launched_at and not st.responded and not NPC.IsStunned(f) then
 									timeout=math.min(timeout,math.max(0.39,H.shot_lead(f,0)+0.06))
+								end
+							end
+							-- Running can still be the old staging move. Retry
+							-- only before windup, and give the last attempt its
+							-- full budget to turn or walk around an obstacle.
+							if tgt_ok and st.tries < 2 and not st.windup and not st.launched_at then
+								local gap = H.dist2d(pf, Entity.GetAbsOrigin(st.target))
+								local stalled = now - st.progress_at
+								if gap < st.approach_d - 24 or NPC.IsStunned(f) then
+									st.approach_d, st.progress_at = gap, now
+								elseif (gap > rng + 55 and stalled >= 0.26 + H.latency())
+									or (running and gap > rng + 20 and now >= st.watch_at + 0.16 and stalled > 0.15)
+									or (idle and gap <= rng + 55 and stalled >= H.shot_lead(f, 0) + 0.12) then
+									timeout = 0
 								end
 							end
 							local in_flight = st.launched_at and now - st.launched_at < lead + 0.12
@@ -2797,7 +2886,8 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 					else
 						any_pull = true
 						local dest = pull_point(ctx, st, pf, k)
-						if dest then move(f, st, dest, 0.20, 32) end
+						local gap = st.aggro_at and now - st.aggro_at < 0.8 and 0.13 or 0.20
+						if dest then move(f, st, dest, gap, 32) end
 					end
 				end
 				-- never stand in the box at the spawn check
@@ -3177,7 +3267,8 @@ function script.OnScriptsLoaded()
 	H.sync_forge_bind(Heroes.GetLocal())
 	if Up.mode then Up.run(Up.mode:Get()==1,true) end
 	if Log and Log.Write then
-		Log.Write(string.format("[Forge Stacker] loaded v%s, enemy radius %.0f", K.VERSION, ui.fstack_auto_enemy:Get()))
+		local pages=R.general and "General + Heroes" or (R.generalOnly and "General" or (R.shortcut and "General shortcut + Heroes" or "Heroes"))
+		Log.Write(string.format("[Forge Stacker] loaded v%s, enemy radius %.0f, tabs=%s", K.VERSION, ui.fstack_auto_enemy:Get(),pages))
 	end
 end
 
