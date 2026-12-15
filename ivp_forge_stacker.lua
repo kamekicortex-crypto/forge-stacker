@@ -1,4 +1,4 @@
--- Forge Stacker 2.8.1 | Umbrella Lua
+-- Forge Stacker 2.8.2 | Umbrella Lua
 -- Оставь одну копию scripts/ivp_forge_stacker.lua. Invoker Pro не требуется.
 -- Настройки и обновления в General → Forge Stacker и Heroes → Hero List → Forge Stacker.
 -- Для запуска только по кнопке отключи «Авто-стак форжами (без кнопки)».
@@ -6,7 +6,7 @@
 -- Для работы не нужны отдельная панель биндов, автопауза или IVP Lab.
 local script = {}
 local H, state, ui, K, R = {}, {}, {}, {}, {}
-K.VERSION = "2.8.1"
+K.VERSION = "2.8.2"
 K.REPO = "kamekicortex-crypto/forge-stacker"
 K.FILE = "ivp_forge_stacker.lua"
 
@@ -2013,20 +2013,32 @@ function H.fstack_pull_dir(me, ctx, mp, now, need, camps)
 	return best.dx, best.dy, best.narrow, best.wide
 end
 
--- The eastern lip of good_8 can be over 1000 units from the spawner.
--- Use one short moving approach for vision, with a verified escape.
--- The caller turns back before reaching the destination if still blind.
+-- The safe spot outside a camp may be on the other side of a vision
+-- blocker. Approach from the exit side once, with time to get back out.
 local function sight_step(c,p,speed,left)
 	local dx,dy,dist=H.norm2d(p.x-c.pos.x,p.y-c.pos.y)
-	if dist<535 or dist>1450 then return end
-	local x,y=c.pos.x+dx*365,c.pos.y+dy*365
-	local goal=Vector(x,y,H.ground_z(x,y,c.pos.z))
-	if not H.fstack_open(goal,40) then return end
-	local outside=H.wait_outside(c,goal)
-	if not outside then return end
-	local available=left-H.dist2d(goal,outside)/speed-1.10
-	if available<0.45 then return end
-	return goal,math.min(available,(dist-450)/speed+0.45)
+	if dist<380 or dist>1450 then return end
+	local function step(ux,uy)
+		local r = c.box and 340 or 425
+		local x,y=c.pos.x+ux*r,c.pos.y+uy*r
+		local goal=Vector(x,y,H.ground_z(x,y,c.pos.z))
+		if not H.fstack_open(goal,55) then return end
+		local walk=H.dist2d(p,goal)
+		if walk<55 or walk>dist or (goal.x-p.x)*dx+(goal.y-p.y)*dy>=0 then return end
+		for i=1,math.ceil(walk/75)-1 do
+			local t=i*75/walk
+			local a,b=p.x+(x-p.x)*t,p.y+(y-p.y)*t
+			if not H.fstack_open(Vector(a,b,H.ground_z(a,b,c.pos.z)),55) then return end
+		end
+		local outside=H.wait_outside(c,goal)
+		if not outside then return end
+		local available=left-H.dist2d(goal,outside)/speed-1.35-H.latency()*2
+		if available<walk/speed+0.15 then return end
+		return goal,math.min(available,walk/speed+0.55+H.latency())
+	end
+	local goal,duration=step(dx,dy)
+	if goal then return goal,duration end
+	if dx*c.dx+dy*c.dy>0.45 then return step(c.dx,c.dy) end
 end
 
 -- Normal stacking, one forge per camp:
@@ -2564,6 +2576,23 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 		local dx, dy = ctx.dx, ctx.dy
 		local rx, ry = pf.x - ctx.edge.x, pf.y - ctx.edge.y
 		local along, side = rx * dx + ry * dy, ry * dx - rx * dy
+		-- Once the entire visible pack is clear, avoid extending a long
+		-- escape by another 490 every time the spirit nears its goal.
+		-- Never shorten the first move or reverse back towards the camp.
+		if #ctx.creeps>0 then st.last_clear = #ctx.box_creeps==0 and now or nil end
+		if st.aggro_at and st.way and to_spawn<=2.4 and along>=730
+			and H.dist2d(pf,ctx.pos)>=1450 and st.last_clear and now-st.last_clear<=2.4
+			and not H.fstack_in_box(ctx,pf) and Entity.GetHealth(f)>240 then
+			local safe=true
+			for _,u in ipairs(ctx.creeps) do
+				local keep = math.max(660,H.forge_attack_range(me,f)+90,(NPC.GetAttackRange(u) or 100)+180)
+				if H.dist2d(pf,Entity.GetAbsOrigin(u)) < keep+math.max(0,to_spawn)*220 then
+					safe=false
+					break
+				end
+			end
+			if safe and H.dist2d(pf,st.way)<=115 then return nil end
+		end
 		local stalled = false
 		if st.way and H.dist2d(pf, st.way) > 115 then
 			local left = H.dist2d(pf, st.way)
@@ -2662,20 +2691,42 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 			end
 			-- Time the vision pass to reach firing range just before the order.
 			-- Never treat a missing target in fog as a confirmed clear.
-			if ctx.radiant_pair and not near_cr and not g.looked and not fs.fst[f] and tta>0.35
-				and tta<=H.clamp((H.dist2d(pf,ctx.pos)-450)/speed+0.30,1.15,3.8) then
-				g.looked=true
-				local goal,duration=sight_step(ctx,pf,speed,to_spawn)
-				if goal then
-					g.look,g.look_until,fs.ord_at[f]=goal,now+duration,nil
-					H.fstack_dbg("sight"..k,string.format("camp %d checking vision from %.0f, %.2fs budget",
-						k,H.dist2d(pf,ctx.pos),duration))
+			if not near_cr and not g.looked and not fs.fst[f] and tta>0.05
+				and now >= (g.sight_retry or 0) and tta<=H.clamp((H.dist2d(pf,ctx.pos)-310)/speed+0.45,0.95,4.0) then
+				g.sight_retry=now+0.22
+				local _,full=H.farm_camp_visibility(ctx.pos,ctx.box)
+				if not full and not fs.camps[k].empty then
+					local goal,duration=sight_step(ctx,pf,speed,to_spawn)
+					if goal then
+						g.looked,g.look,g.look_until,fs.ord_at[f]=true,goal,now+duration,nil
+						H.fstack_dbg("sight"..k,string.format("camp %d checking vision from %.0f, %.2fs budget",
+							k,H.dist2d(pf,ctx.pos),duration))
+					end
 				end
 			end
 			-- The adjusted shot time can be later than the nominal one.
 			-- Keep the revealed camp in view until the shot is ordered.
 			-- The original return deadline still applies whenever vision drops.
-			local leave_blind=g.look and not near_cr and (now>=g.look_until or H.dist2d(pf,g.look)<125 or tta<=0)
+			local leave_blind=g.look and not near_cr and (now>=g.look_until or tta<=-0.65)
+			if g.look and near_cr and not g.revealed then
+				g.revealed=true
+				-- Keep sight without walking deeper into the pack while
+				-- waiting for the adjusted shot time.
+				local x,y,d=H.norm2d(pf.x-ctx.pos.x,pf.y-ctx.pos.y)
+				if d>850 then
+					-- The pack appeared during the normal approach. Let the
+					-- regular firing spot use the unit's full attack range.
+					g.look,g.looked=nil,nil
+				elseif d>390 then
+					local r=math.min(425,d-45)
+					local stop=Vector(ctx.pos.x+x*r,ctx.pos.y+y*r,ctx.pos.z)
+					if H.fstack_open(stop,55) then
+						g.look,fs.ord_at[f]=stop,nil
+						move(f,nil,stop,0.10,15)
+					end
+				end
+				H.fstack_dbg("revealed"..k,string.format("camp %d revealed %d at %.0f",k,#pick,H.dist2d(ctx.pos,pf)))
+			end
 			if g.look and (leave_blind or fs.fst[f]) then
 				g.look,g.wait_spot,fs.ord_at[f]=nil,nil,nil
 			end
@@ -2771,6 +2822,13 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 					-- A fallback camp may have a much shorter exit than the
 					-- original one. Fast melee packs can get back before :00.
 					delay=H.clamp(60-atk_sec-H.clamp(crossing+2.55,4.0,4.3),0,2.0)
+				elseif #ctx.creeps>=6 and walk<=1.5 then
+					-- The approach is subtracted below. On an existing stack
+					-- even a tiny last step used to reset the entire delay.
+					local slow = slowest<300 and ctx.r_max>=250
+					local span = slow and H.clamp(crossing+2.6,4.95,5.25)
+						or H.clamp(crossing+2.30,4.45,4.85)
+					delay=H.clamp(60-atk_sec-span,0,1.65)
 				elseif #ctx.creeps<=5 and walk<=1.5 and ctx.exit > rng - 50 and walk > 0 then
 					-- The approach is already subtracted from the order time below.
 					-- Keep the adjustment on a cardinal exit too. A slow
@@ -2800,7 +2858,7 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 						tostring(NPC.IsStunned(f)), #pick, cr and dcr or -1, rng, order_in, ctx.exit, delay), 0.1)
 				end
 			end
-			if order_in > 0 and not fs.fst[f] then
+			if (order_in > 0 or (g.look and not cr)) and not fs.fst[f] then
 				next_impact = math.min(next_impact or math.huge, hit_in + delay)
 				if near_cr and not g.look then spot = H.fstack_stage_step(ctx, g, pf, spot, now) end
 				if H.dist2d(pf, spot) > 60 then
@@ -2825,7 +2883,7 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 				if ctx.dire_mid and ui.adapt:Get() and #ctx.creeps >= 6 then
 					st.dense_dire = true
 				end
-				if not cr and not st.launched_at and not st.aggro_at and st.mode=="hit" then
+				if not cr and not st.ord_at and not st.launched_at and not st.aggro_at and st.mode=="hit" then
 					st.mode,st.blind,st.ord_at,st.target,st.dst="pull",true,nil,nil,nil
 					H.fstack_dbg("missing"..k,"camp "..k.." no target, waiting outside")
 				end
@@ -2884,7 +2942,10 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 									timeout = 0
 								end
 							end
-							if not tgt_ok or age >= timeout then
+							-- A brief vision gap just after the order is not
+							-- proof of a missed shot. Let the launch event arrive.
+							local lost = not tgt_ok and age>=math.min(st.impact_wait,0.50+H.latency())
+							if lost or (tgt_ok and age >= timeout) then
 								st.ord_at = nil
 								st.tries = st.tries + 1
 								H.fstack_dbg("retry" .. k, string.format("camp %d no shot or aggro after %.2fs", k, age), 0.4)
@@ -2990,7 +3051,7 @@ function H.trace_pulls(me, now)
 	local traces = state.pull_traces
 	if not (fs and fs.confirmed) and not next(traces) then return end
 	local clock = H.dota_clock(now)
-	if fs and fs.confirmed and fs.spawn - clock <= 12 then
+	if fs and fs.confirmed and fs.spawn > clock and fs.spawn - clock <= 12 then
 		for f,k in pairs(fs.assign) do
 			local st = fs.fst[f]
 			if fs.camps[k] then
@@ -2998,19 +3059,52 @@ function H.trace_pulls(me, now)
 				local id = c.key
 				local t = traces[id]
 				if not t or t.spawn ~= fs.spawn then
-					t = {spawn=fs.spawn, c=c, k=k, next_at=0, shown=0}
+					t = {spawn=fs.spawn, c=c, k=k, next_at=0, shown=0, known={}}
 					traces[id] = t
 				end
 				t.unit, t.st = f, st
+				if not t.sample or now-t.sample>=0.18 then
+					t.sample=now
+					for u,rec in pairs(fs.cobs) do
+						if rec.camp==k then t.known[u]=true end
+					end
+				end
 			end
 		end
 	end
 	if not next(traces) then return end
 	for id,t in pairs(traces) do
 		local left = t.spawn - clock
-		local redirected = fs and fs.assign[t.unit] and fs.camps[fs.assign[t.unit]].key ~= id
-		if redirected or left < -0.5 or left > 12 then
+		local redirected = fs and fs.spawn==t.spawn and fs.assign[t.unit] and fs.camps[fs.assign[t.unit]].key ~= id
+		if redirected or left < -2.5 or left > 12 then
 			traces[id] = nil
+		elseif left <= 0 then
+			-- A clear box at :59.9 doesn't prove a spawn. Look for both
+			-- previously tracked units and newly visible ones after :00.
+			if left<=-0.35 and now>=t.next_at then
+				t.next_at=now+0.25
+				local c,old,fresh,inside=t.c,0,0,0
+				for _,u in ipairs(H.neutrals(c.pos,2200,Entity.GetTeamNum(me))) do
+					local p=Entity.GetAbsOrigin(u)
+					local in_box=p and (c.box and H.farm_point_in_box(p,c.box,0) or (not c.box and H.fstack_in_box(c,p)))
+					if t.known[u] then
+						old=old+1
+						if in_box then inside=inside+1 end
+					elseif in_box and H.belongs_to_camp(u,c) then
+						fresh=fresh+1
+					end
+				end
+				local shot=t.st and (t.st.launched_at or t.st.aggro_at)
+				local both=shot and old>0 and fresh>0
+				if both or left<=-1.65 then
+					local _,full=H.farm_camp_visibility(c.pos,c.box)
+					H.fstack_dbg("after"..id,string.format(
+						"after spawn camp %d (%.0f,%.0f): %s, old visible=%d inside=%d newly seen in box=%d full vision=%s",
+						t.k,c.pos.x,c.pos.y,both and "both groups seen" or (shot and "unconfirmed" or "no confirmed attack"),
+						old,inside,fresh,tostring(full)),0.3)
+					traces[id]=nil
+				end
+			end
 		elseif now >= t.next_at or left < 0.22 then
 			t.next_at = now + 0.14
 			local stage = left <= 0.13 and 3 or (left <= 1.65 and 2 or (left <= 3.4 and 1 or 0))
