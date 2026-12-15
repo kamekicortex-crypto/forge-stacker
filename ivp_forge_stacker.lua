@@ -1,4 +1,4 @@
--- Forge Stacker 2.8.3 | Umbrella Lua
+-- Forge Stacker 2.8.4 | Umbrella Lua
 -- Оставь одну копию scripts/ivp_forge_stacker.lua. Invoker Pro не требуется.
 -- Настройки и обновления в General → Forge Stacker и Heroes → Hero List → Forge Stacker.
 -- Для запуска только по кнопке отключи «Авто-стак форжами (без кнопки)».
@@ -6,7 +6,7 @@
 -- Для работы не нужны отдельная панель биндов, автопауза или IVP Lab.
 local script = {}
 local H, state, ui, K, R = {}, {}, {}, {}, {}
-K.VERSION = "2.8.3"
+K.VERSION = "2.8.4"
 K.REPO = "kamekicortex-crypto/forge-stacker"
 K.FILE = "ivp_forge_stacker.lua"
 
@@ -635,6 +635,7 @@ end
 local function reset_state()
 	state.my_summons = { forges = {}, at = -10 }
 	state.pull_traces = {}
+	state.pull_timing = {}
 	state.exits = {}
 	state.manual_until = setmetatable({}, {__mode="k"})
 	state.manual_focus = setmetatable({}, {__mode="k"})
@@ -2343,7 +2344,8 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 				else
 					local left = inv and Ability.GetCooldown(inv) or 0
 					status = left > 0.05 and string.format(L("fs_invoke"), left) or L("fs_busy")
-					H.fstack_dbg("inv_cd", "Invoke unavailable", 2)
+					H.fstack_dbg("inv_cd",string.format("Invoke unavailable: cooldown %.2fs, %.2fs until attack, %.2fs walk",
+						left,tta,primary),2)
 				end
 				fs.cast_try_at = now + 0.10
 			else
@@ -2643,6 +2645,13 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 			if left < st.remaining - 28 or NPC.IsStunned(f) then
 				st.remaining, st.advanced = left, now
 			end
+			-- A lost first move inside the box costs the back row its exit.
+			-- Retry straight once before trying the usual diagonal detour.
+			if ctx.radiant_pair and along<0 and st.aggro_at and not st.exit_retry
+				and now-st.aggro_at<0.7 and now-st.advanced>=0.27+H.latency() then
+				st.exit_retry,st.advanced,st.dst=true,now,nil
+				return st.way
+			end
 			stalled = now - st.advanced >= 0.45 + H.latency()
 			if not stalled and (st.way.x-pf.x)*dx + (st.way.y-pf.y)*dy > 50 then return st.way end
 		end
@@ -2789,7 +2798,7 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 
 			-- Reserve time for the slowest creep to clear the actual exit.
 			-- Early hits on a short exit let the pack return before the spawn.
-			local delay,slowest,crossing = 0,math.huge,0
+			local delay,slowest,crossing,adjust = 0,math.huge,0,0
 			if ui.adapt:Get() and not fs.fst[f] and #ctx.creeps > 0 then
 				for _, u in ipairs(ctx.creeps) do
 					local up = Entity.GetAbsOrigin(u)
@@ -2827,13 +2836,20 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 					-- the front row return. Walk and flight are counted below.
 					local span
 					if ctx.ancients then
-						span=H.clamp(crossing+1.30,4.35,4.70)
+						-- On the long east exit the front row can reach its
+						-- leash before the slowest unit clears the box.
+						span=H.clamp(crossing+1.30,4.35,ctx.exit>700 and 4.50 or 4.70)
 					elseif #pick>=14 and rng>=400 then
 						-- Leave less time for a large pack to surround a
 						-- rooted spirit. Keep enough for the back row.
 						span=H.clamp(crossing+1.80,3.98,4.42)
 					else
 						span=H.clamp(crossing+2.10,4.30,slowest<300 and 4.85 or 4.65)
+					end
+					-- The longer south-east exit often requires turning away
+					-- from HOLD and walking a step before the first shot.
+					if not ctx.ancients and ctx.exit>540 and walk>0 then
+						span=span+math.min(0.20,walk)
 					end
 					delay=H.clamp(60-atk_sec-span,0,2.05)
 				elseif ctx.ancients and #ctx.creeps<6 and walk<=2 then
@@ -2904,6 +2920,15 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 				elseif ctx.exit > rng - 50 and walk > 0 then
 					delay = 0
 				end
+				if ctx.radiant_pair and walk<=2 and #pick>0 then
+					local prev=state.pull_timing[fs.camps[k].key]
+					if prev and math.abs(fs.spawn-prev.spawn-60)<0.2 and prev.dx*ctx.dx+prev.dy*ctx.dy>0.96
+						and ((dense and math.abs(prev.count-#pick)<=math.max(2,prev.count*0.25))
+							or (g.revealed and prev.partial and math.abs(prev.seen-#pick)<=1)) then
+						adjust=prev.adjust
+						delay=math.max(0,delay-adjust)
+					end
+				end
 			end
 			-- Large spawn boxes can put the safe waiting spot well outside attack
 			-- range. Budget the final approach as well as the projectile flight.
@@ -2935,16 +2960,26 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 				if not st then
 					g.look=nil
 					st = { mode = "hit", tries = 0 }
+					if ctx.radiant_pair then
+						st.seen,st.adjust,st.partial=#pick,adjust,g.revealed
+					end
 					if dense then
 						st.dense_upper=not ctx.ancients
+						st.pack=#pick
 						H.fstack_dbg("dense"..k, string.format(
-							"camp %d dense pack=%d heading=%.1f exit=%.0f target_dist=%.0f walk=%.2f delay=%.2f",
-							k, #pick, math.deg(math.atan(ctx.dy,ctx.dx)), ctx.exit, dcr, walk, delay), 0.5)
+							"camp %d dense pack=%d heading=%.1f exit=%.0f target_dist=%.0f walk=%.2f delay=%.2f correction=%+.2f",
+							k, #pick, math.deg(math.atan(ctx.dy,ctx.dx)), ctx.exit, dcr, walk, delay,adjust), 0.5)
 					end
 					if ctx.dire_mid and ui.adapt:Get() and #ctx.creeps<=5 then
 						st.mid_small=true
 					end
 					fs.fst[f] = st
+				end
+				-- The back row sometimes appears only as the spirit walks
+				-- into range. Keep the largest observed pack for feedback.
+				if ctx.radiant_pair and #ctx.creeps>=(ctx.ancients and 6 or 10) then
+					st.pack=math.max(st.pack or 0,#ctx.creeps)
+					st.dense_upper=not ctx.ancients
 				end
 				if ctx.dire_north and ui.adapt:Get() and #ctx.creeps > 0 and #ctx.creeps <= 3 and ctx.r_max <= 220 then
 					st.north_melee = true
@@ -3003,9 +3038,12 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 							if tgt_ok and st.tries < 2 and not st.windup then
 								local gap = H.dist2d(pf, Entity.GetAbsOrigin(st.target))
 								local stalled = now - st.progress_at
-								if gap < st.approach_d - 24 or NPC.IsStunned(f) then
+								-- A stationary spirit can be turning into the walk.
+								-- Count a first step before considering a retry.
+								local grace=st.pack and 0.40 or 0.26
+								if gap < st.approach_d - (st.pack and 12 or 24) or NPC.IsStunned(f) then
 									st.approach_d, st.progress_at = gap, now
-								elseif (gap > rng + 55 and stalled >= 0.26 + H.latency())
+								elseif (gap > rng + 55 and stalled >= grace + H.latency())
 									or (running and gap > rng + 20 and now >= st.watch_at + 0.16 and stalled > 0.15)
 									or (idle and gap <= rng + 55 and stalled >= H.shot_lead(f, 0) + 0.12) then
 									timeout = 0
@@ -3192,16 +3230,48 @@ function H.trace_pulls(me, now)
 						H.dist2d(c.pos, p), tostring(NPC.IsRunning(unit)), tostring(NPC.IsStunned(unit)),tostring(H.fstack_in_box(c,p)))
 				end
 				local n, out, back = 0,0,0
+				local late,returned,example,remaining=0,0,nil,0
+				local g=fs and fs.spawn==t.spawn and fs.geo[t.k]
 				for _,u in ipairs(H.neutrals(c.pos, 1750, Entity.GetTeamNum(me))) do
 					local rec = fs and fs.cobs[u]
 					local p = Entity.GetAbsOrigin(u)
 					if (rec and rec.camp == t.k) or (not rec and H.fstack_in_box(c, p) and H.belongs_to_camp(u,c)) then
-						if H.farm_point_in_box(p,c.box,0) or (not c.box and H.fstack_in_box(c,p)) then n=n+1 else out=out+1 end
+						if H.farm_point_in_box(p,c.box,0) or (not c.box and H.fstack_in_box(c,p)) then
+							n=n+1
+							if stage==3 and rec and rec.camp==t.k and t.known[u] then
+								if rec.back or (rec.return_at and now-rec.return_at<1.3) then
+									returned=returned+1
+								elseif g and rec.tow_at and now-rec.tow_at<1.0 then
+									late=late+1
+									local dist=H.fstack_box_exit(c,p.x,p.y,g.dx,g.dy)
+									local speed=H.clamp(NPC.GetMoveSpeed(u) or 300,180,480)
+									remaining=math.max(remaining,dist/speed-left)
+								end
+								example=example or NPC.GetUnitName(u)
+							end
+						else out=out+1 end
 						if rec and rec.back then back=back+1 end
 					end
 				end
 				H.fstack_dbg("trace"..id, string.format("camp %d (%.0f,%.0f) %s order=%s in=%d out=%d returning=%d, %.2fs to spawn",
 					t.k,c.pos.x,c.pos.y,info,t.st and t.st.target and "attack" or "none",n,out,back,left),0.15)
+				-- Learn only from observed blockers on an active pull. Hidden
+				-- units, a dead spirit and manual takeovers give no timing cue.
+				local st=t.st
+				if stage==3 and unit and st and st.pack and st.aggro_at and n>0 and g
+					and fs.assign[unit]==t.k and ui.adapt:Get() then
+					local fix=0
+					if late>0 and returned==0 then fix=H.clamp(remaining,0.18,0.55)
+					elseif returned>0 and late==0 then fix=-math.min(0.36,0.16+0.04*returned) end
+					if fix~=0 then
+						fix=H.clamp(st.adjust+fix,-0.36,0.60)
+						state.pull_timing[id]={spawn=t.spawn,dx=g.dx,dy=g.dy,count=st.pack,adjust=fix,
+							partial=st.partial,seen=st.seen}
+					end
+					H.fstack_dbg("blocker"..id,string.format(
+						"camp %d blocker=%s trailing=%d returned=%d next correction=%+.2f",
+						t.k,example or "unknown",late,returned,fix),0.2)
+				end
 			end
 		end
 	end
