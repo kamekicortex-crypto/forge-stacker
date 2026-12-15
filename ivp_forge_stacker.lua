@@ -1,4 +1,4 @@
--- Forge Stacker 2.8.2 | Umbrella Lua
+-- Forge Stacker 2.8.3 | Umbrella Lua
 -- Оставь одну копию scripts/ivp_forge_stacker.lua. Invoker Pro не требуется.
 -- Настройки и обновления в General → Forge Stacker и Heroes → Hero List → Forge Stacker.
 -- Для запуска только по кнопке отключи «Авто-стак форжами (без кнопки)».
@@ -6,7 +6,7 @@
 -- Для работы не нужны отдельная панель биндов, автопауза или IVP Lab.
 local script = {}
 local H, state, ui, K, R = {}, {}, {}, {}, {}
-K.VERSION = "2.8.2"
+K.VERSION = "2.8.3"
 K.REPO = "kamekicortex-crypto/forge-stacker"
 K.FILE = "ivp_forge_stacker.lua"
 
@@ -1893,13 +1893,26 @@ function H.fstack_scan(ctx, now)
 		sc.longest = math.max(sc.longest, sc.dirs[i + 1].narrow)
 	end
 	-- A narrow gap can fall between the initial 22.5-degree samples.
-	if sc.longest < 300 then
+	-- The two Radiant exits west of mid have gaps between the coarse
+	-- directions. A wide route towards the hero can cross the long edge.
+	local west = ctx.anchor and (ctx.anchor[1]==-4013 or ctx.anchor[1]==-5024)
+	local narrow = sc.longest < 300
+	if narrow or west then
 		for i = 0, 15 do
 			local a = (i + 0.5) * math.pi / 8
-			local d = H.fstack_ray(ctx, math.cos(a), math.sin(a))
-			sc.dirs[#sc.dirs+1] = d
-			sc.longest = math.max(sc.longest, d.narrow)
+			if narrow or math.cos(a)>0 then
+				local d = H.fstack_ray(ctx, math.cos(a), math.sin(a))
+				sc.dirs[#sc.dirs+1] = d
+				sc.longest = math.max(sc.longest, d.narrow)
+			end
 		end
+	end
+	if west then
+		-- Also sample the middle of the gap when the hero isn't on that line.
+		local a=math.rad(ctx.anchor[1]==-4013 and -28 or -65)
+		local d=H.fstack_ray(ctx,math.cos(a),math.sin(a))
+		sc.dirs[#sc.dirs+1]=d
+		sc.longest=math.max(sc.longest,d.narrow)
 	end
 	state.fstack_scan[key] = sc
 	return sc
@@ -1990,6 +2003,17 @@ function H.fstack_pull_dir(me, ctx, mp, now, need, camps)
 			-- Both ancient spawners are offset. Prefer a shorter crossing
 			-- when two exits have comparable clearance.
 			q=q-H.clamp((d.ex-530)*0.0007,0,0.27)
+		end
+		if ctx.anchor and ctx.anchor[1]==-5024 and d.wide>=need and d.ex<=610 then
+			-- Give the trailing dragon space to pass the first tree.
+			q=q+0.07*H.clamp((d.dx-0.34)/0.08,0,1)
+		elseif ctx.anchor and ctx.anchor[1]==-5024 and d.ex>700 then
+			-- A slightly shorter runway beyond the box is enough if the
+			-- pack has much less distance to travel inside it.
+			q=q-H.clamp((d.ex-700)*0.0014,0,0.29)
+		elseif ctx.anchor and ctx.anchor[1]==-4013 and d.wide>=need then
+			-- Leave the southern passage free for the ancient pack.
+			q=q+0.12*H.clamp((d.dx*0.883-d.dy*0.469-0.84)/0.16,0,1)
 		end
 		local dot = d.dx * bx + d.dy * by
 		if pond and d.wide>=need and dot>0.4 then
@@ -2520,6 +2544,26 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 			if st then st.dst, st.held = dst, false end
 		end
 	end
+	-- The nearest neutral can be isolated on the front edge of a large
+	-- stack. Prefer a target surrounded by the pack, with a bounded step.
+	local function pack_target(pick,pf,rng,nearest,dmin,speed)
+		local points={}
+		for i,u in ipairs(pick) do points[i]=Entity.GetAbsOrigin(u) end
+		local best,dist,score=nearest,dmin,-math.huge
+		local budget=math.max(dmin,rng-20)+math.min(110,speed*0.33)
+		for i,p in ipairs(points) do
+			local d=H.dist2d(p,pf)
+			if d<=budget then
+				local s=-math.max(0,d-rng)/speed - 0.001*d
+				for _,q in ipairs(points) do
+					local dx,dy=p.x-q.x,p.y-q.y
+					if dx*dx+dy*dy<=470*470 then s=s+1 end
+				end
+				if s>score or (s==score and pick[i]==nearest) then best,dist,score=pick[i],d,s end
+			end
+		end
+		return best,dist
+	end
 	local function attack(f, st, cr, ctx)
 		fs.ord_at[f] = now
 		st.ord_at, st.target, st.dst, st.held = now, cr, nil, false
@@ -2683,11 +2727,16 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 				if d < dcr then cr, dcr = u, d end
 			end
 			local speed = H.forge_speed(f)
+			local dense = ctx.radiant_pair and #pick >= (ctx.ancients and 6 or 10)
+			if dense and tta<=2.0 and (not fs.fst[f] or (fs.fst[f].mode=="hit" and not fs.fst[f].ord_at)) then
+				cr,dcr=pack_target(pick,pf,rng,cr,dcr,speed)
+			end
 			local walk = math.max(0, dcr - rng) / speed
 			local lead = H.shot_lead(f, math.min(rng, dcr))
 			local g, spot = fs.geo[k], ctx.hold
-			if near_cr and nd > hit_d then
-				spot = approach_point(ctx, Entity.GetAbsOrigin(near_cr), ctx.hold, hit_d)
+			local stand_off = dense and not ctx.ancients and rng+65 or hit_d
+			if near_cr and nd > stand_off then
+				spot = approach_point(ctx, Entity.GetAbsOrigin(near_cr), ctx.hold, stand_off)
 			end
 			-- Time the vision pass to reach firing range just before the order.
 			-- Never treat a missing target in fog as a confirmed clear.
@@ -2773,6 +2822,20 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 					if #ctx.creeps>=6 then span=math.min(span+0.35,slow and 5.65 or 4.95) end
 					if long_shot and #ctx.creeps<=5 then span=math.min(span,5.0) end
 					delay=H.clamp(60-atk_sec-span,0,2.1)
+				elseif dense and walk<=2 then
+					-- The last unit must cross before :00 without letting
+					-- the front row return. Walk and flight are counted below.
+					local span
+					if ctx.ancients then
+						span=H.clamp(crossing+1.30,4.35,4.70)
+					elseif #pick>=14 and rng>=400 then
+						-- Leave less time for a large pack to surround a
+						-- rooted spirit. Keep enough for the back row.
+						span=H.clamp(crossing+1.80,3.98,4.42)
+					else
+						span=H.clamp(crossing+2.10,4.30,slowest<300 and 4.85 or 4.65)
+					end
+					delay=H.clamp(60-atk_sec-span,0,2.05)
 				elseif ctx.ancients and #ctx.creeps<6 and walk<=2 then
 					local span = ctx.exit>700 and H.clamp(crossing+0.65,4.25,4.65)
 						or H.clamp(crossing+2.25,4.55,4.95)
@@ -2872,6 +2935,12 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 				if not st then
 					g.look=nil
 					st = { mode = "hit", tries = 0 }
+					if dense then
+						st.dense_upper=not ctx.ancients
+						H.fstack_dbg("dense"..k, string.format(
+							"camp %d dense pack=%d heading=%.1f exit=%.0f target_dist=%.0f walk=%.2f delay=%.2f",
+							k, #pick, math.deg(math.atan(ctx.dy,ctx.dx)), ctx.exit, dcr, walk, delay), 0.5)
+					end
 					if ctx.dire_mid and ui.adapt:Get() and #ctx.creeps<=5 then
 						st.mid_small=true
 					end
@@ -2982,9 +3051,10 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 							st.mode, st.ord_at, st.rehit_at, st.way = "pull", nil, now, nil
 						end
 					end
-					-- Repeated turns for extra shots stalled the spirit while
-					-- the rest of the pack was already heading back to evil_5.
-					local can_turn = (not st.dense_dire or (not st.rehit_at and to_spawn > 2.55 and #ctx.box_creeps > 0))
+					-- Remember the initial pack size even as the front row
+					-- leaves vision. A second shot can stall the entire pull.
+					local can_turn = not st.dense_upper
+						and (not st.dense_dire or (not st.rehit_at and to_spawn > 2.55 and #ctx.box_creeps > 0))
 						and (not st.north_melee or (to_spawn > 2.25 and #ctx.box_creeps > 0))
 					if can_turn and st.mode == "pull" and st.aggro_at and to_spawn > 1.20 and not NPC.IsStunned(f)
 						and now - (st.rehit_at or st.aggro_at) >= 0.95 and not H.fstack_in_box(ctx, pf) then
