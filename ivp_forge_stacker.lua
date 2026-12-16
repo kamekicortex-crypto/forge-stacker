@@ -1,4 +1,4 @@
--- Forge Stacker 2.8.4 | Umbrella Lua
+-- Forge Stacker 2.8.8 | Umbrella Lua
 -- Оставь одну копию scripts/ivp_forge_stacker.lua. Invoker Pro не требуется.
 -- Настройки и обновления в General → Forge Stacker и Heroes → Hero List → Forge Stacker.
 -- Для запуска только по кнопке отключи «Авто-стак форжами (без кнопки)».
@@ -6,7 +6,7 @@
 -- Для работы не нужны отдельная панель биндов, автопауза или IVP Lab.
 local script = {}
 local H, state, ui, K, R = {}, {}, {}, {}, {}
-K.VERSION = "2.8.4"
+K.VERSION = "2.8.8"
 K.REPO = "kamekicortex-crypto/forge-stacker"
 K.FILE = "ivp_forge_stacker.lua"
 
@@ -41,6 +41,16 @@ local TXT = {
 		ivp_fs_wider = "Expand camp search",
 		ivp_fs_wider_tip = "If nearby camps are unavailable, search farther along routes the spirit can finish in time.",
 		ivp_fs_skip = "Skip · %s clear until %d:00",
+		ivp_fs_verify = "Checking stack · camp %d",
+		ivp_fs_confirmed = "Stack confirmed · camp %d",
+		ivp_fs_failed = "Stack failed · switching camp %d",
+		ivp_fs_unsure = "Stack unconfirmed · camp %d",
+		ivp_fs_total = "Stacks %d/%d",
+		ivp_fs_pending = "checking %s",
+		ivp_fs_missed = "failed %s",
+		ivp_fs_unknown = "unverified %s",
+		ivp_fs_rotate = "Stack failed · looking for another camp",
+		ivp_fs_fog_route = "No vision · trying a different route",
 		ivp_fs_deny = "Deny a low-HP spirit with another spirit",
 		ivp_fs_deny_hero = "Allow an idle Invoker to finish it",
 		ivp_fs_st_far = "Forges: no suitable camp in range",
@@ -99,6 +109,16 @@ local TXT = {
 		ivp_fs_wider = "Расширять поиск кемпов",
 		ivp_fs_wider_tip = "Если рядом нет подходящего кемпа, ищет дальше с учётом пути, времени жизни форжа и спавна.",
 		ivp_fs_skip = "Пропуск · %s пуст до %d:00",
+		ivp_fs_verify = "Проверка стака · кемп %d",
+		ivp_fs_confirmed = "Стак подтверждён · кемп %d",
+		ivp_fs_failed = "Стак не вышел · меняю кемп %d",
+		ivp_fs_unsure = "Стак не подтверждён · кемп %d",
+		ivp_fs_total = "Стаки %d/%d",
+		ivp_fs_pending = "проверяю %s",
+		ivp_fs_missed = "срыв %s",
+		ivp_fs_unknown = "нет данных %s",
+		ivp_fs_rotate = "Стак не вышел · ищу другой кемп",
+		ivp_fs_fog_route = "Нет обзора · смена маршрута",
 		ivp_fs_deny = "Добивать раненого форжа другим форжом",
 		ivp_fs_deny_hero = "Разрешить добивание свободным Инвокером",
 		ivp_fs_st_far = "Форжи: нет подходящего кемпа рядом",
@@ -635,6 +655,8 @@ end
 local function reset_state()
 	state.my_summons = { forges = {}, at = -10 }
 	state.pull_traces = {}
+	state.stack_summary = nil
+	state.check_units, state.check_note, state.check_enabled = {}, nil, false
 	state.pull_timing = {}
 	state.exits = {}
 	state.manual_until = setmetatable({}, {__mode="k"})
@@ -999,7 +1021,41 @@ function H.sync_forge_bind(me)
 	return invoker
 end
 
+-- A second verification may finish several seconds later than the first.
+-- Keep both verdicts tied to this spawn and to the actual assigned camps.
+function H.stack_summary_line()
+	local s=state.stack_summary
+	if not s or not state.now or state.now>=s.until_at then return end
+	local total,confirmed,notes=0,0,{}
+	for k=1,3 do
+		local verdict=s[k]
+		if verdict then
+			total=total+1
+			if verdict=="confirmed" then
+				confirmed=confirmed+1
+			else
+				local pending=verdict=="pending" and state.now<s.deadline
+				local key=verdict=="failed" and "ivp_fs_missed" or pending and "ivp_fs_pending" or "ivp_fs_unknown"
+				notes[#notes+1]=string.format(L(key),"#"..k)
+			end
+		end
+	end
+	if total<2 then return end
+	local line=string.format(L("ivp_fs_total"),confirmed,total)
+	return #notes>0 and line.." · "..table.concat(notes," · ") or line
+end
+
 function H.status_line()
+	local summary=state.check_enabled and H.stack_summary_line()
+	if summary then return summary end
+	local result = state.check_note
+	if state.check_enabled and result and state.now and state.now < result.until_at then
+		return string.format(L(result.key),result.k)
+	end
+	if state.check_enabled then
+		local _,t = next(state.check_units)
+		if t then return string.format(L("ivp_fs_verify"),t.k) end
+	end
 	local note = state.skip_note
 	if note and state.now and state.now < note.until_at and note.record.clear
 		and state.camp_minute == note.record.minute and (state.fstack_on or state.fstack or ui.fstack_auto:Get()) then
@@ -1091,6 +1147,52 @@ function H.fstack_camp_key(c)
 	return math.floor(c.pos.x / 50 + 0.5) * 100000 + math.floor(c.pos.y / 50 + 0.5)
 end
 
+-- debug.log is cleared on client restart. Persist only pull evidence, never
+-- player identifiers or other scripts' messages. Keep disk I/O off the pull.
+local history_events = {
+	assign=true, reroute=true, hit=true, retry=true, shot=true, missing=true,
+	trace=true, blocker=true, finish=true, fogroute=true, after=true, recheck=true,
+}
+local history = {}
+local function write_history(batch)
+	local dir = Engine.GetCheatDirectory()
+	if not dir or dir=="" then return false end
+	local path = dir:gsub("\\","/"):gsub("/+$","").."/ivp_forge_history.log"
+	local limit,mode = 256*1024,"ab"
+	if not history.size or history.size+#batch>limit then
+		local file=io.open(path,"rb")
+		local data=""
+		if file then
+			local chunk,err=file:read(limit)
+			file:close()
+			if err then return false end
+			data=chunk or ""
+		end
+		history.size=#data
+		if history.size+#batch>limit then
+			local tail=data:sub(limit//2):gsub("^[^\n]*\n","")
+			batch=tail..batch
+			history.size,mode=0,"wb"
+		end
+	end
+	local file=io.open(path,mode)
+	if not file then return false end
+	local written=file:write(batch)
+	local closed=file:close()
+	if not written or not closed then return false end
+	history.size=history.size+#batch
+	return true
+end
+local function flush_history()
+	if #history==0 then return end
+	local ok,saved=pcall(write_history,table.concat(history))
+	for i=#history,1,-1 do history[i]=nil end
+	if not ok or not saved then
+		history.disabled=true
+		if Log and Log.Write then Log.Write("[Forge Stacker] local history unavailable") end
+	end
+end
+
 -- Forge stacker events in debug.log (picks, re-picks, casts, spawn checks); each kind at most every `every` s (1)
 function H.fstack_dbg(kind, msg, every)
 	if not Log or type(Log.Write) ~= "function" then return end
@@ -1100,7 +1202,14 @@ function H.fstack_dbg(kind, msg, every)
 	if last and now >= last and now - last < (every or 1.0) then return end
 	state.fstack_dbg_at[kind] = now
 	local c = math.max(0, H.dota_clock(now))
-	Log.Write(string.format("[Invoker Pro forge %d:%04.1f] %s", math.floor(c / 60), c % 60, msg))
+	local line=string.format("[Invoker Pro forge %d:%04.1f] %s", math.floor(c / 60), c % 60, msg)
+	Log.Write(line)
+	if history.disabled or not history_events[kind:match("^%a+")] or #history>=96
+		or not (Engine and Engine.GetCheatDirectory and io and io.open) then return end
+	local ok,stamp=pcall(os.date,"%Y-%m-%d %H:%M:%S")
+	local team=state.fstack and state.fstack.team or state.camp_team
+	history[#history+1]=string.format("%s v%s %s %s\n",ok and stamp or "-",K.VERSION,
+		team==3 and "Dire" or (team==2 and "Radiant" or "-"),line)
 end
 
 -- a status line for the binds panel while no stack is running (first spawn, empty camps)
@@ -1228,6 +1337,54 @@ local function confirm_absence(c,e)
 	return true
 end
 
+-- Misses last for the next pull only. They are separate from "camp cleared":
+-- a failed pull normally leaves a large live pack in the box.
+function H.stack_result(t, e, result, now)
+	e.recheck = nil
+	local s=state.stack_summary
+	if s and t.spawn==s.spawn and s[t.k] then
+		s[t.k],s.until_at=result,now+4
+		for k=1,3 do
+			if s[k]=="pending" then s.until_at=math.max(s.until_at,s.deadline+1.5) end
+		end
+	end
+	if result == "failed" then
+		e.missed = true
+		state.fstack_pick_at = -99
+		if state.fstack and not state.fstack.committed then state.fstack.repick_at = -99 end
+	elseif result == "unsure" then
+		e.recheck = {known=t.known, k=t.k, c=t.c, before=t.before, spawn=t.spawn}
+	end
+	local note=state.check_note
+	if result=="failed" or not note or note.until_at<=now or note.key~="ivp_fs_failed" then
+		state.check_note={key="ivp_fs_"..result,k=t.k,until_at=now+2.6}
+	end
+end
+
+-- A short-lived spirit may expire before making it back. The next clear
+-- view can still resolve the result before the next approach.
+function H.check_returned_pack(e, live, full, reliable, clock, now)
+	local t=e.recheck
+	if not t or not reliable or clock%60>49 then return end
+	local old,fresh=0,0
+	for u in pairs(live) do
+		if t.known[u] then old=old+1
+		elseif H.fstack_in_box(t.c,Entity.GetAbsOrigin(u)) then fresh=fresh+1 end
+	end
+	if old==0 or (not full and (old+fresh<t.before or not select(2,H.farm_camp_visibility(t.c.pos,nil)))) then
+		t.sample=nil
+		return
+	end
+	local result=fresh>0 and "confirmed" or "failed"
+	if t.sample~=result or now-(t.last or -99)>0.55 then t.sample,t.since=result,now end
+	t.last=now
+	if now-t.since>=0.38 then
+		H.stack_result(t,e,result,now)
+		H.fstack_dbg("recheck"..t.c.key,string.format("late check (%.0f,%.0f) %s old=%d new=%d",
+			t.c.pos.x,t.c.pos.y,result,old,fresh))
+	end
+end
+
 function H.fstack_camp_has_creeps(me, c, clock, background, on_site)
 	local now = GameRules.GetGameTime()
 	local e = H.camp_record(c,clock)
@@ -1250,6 +1407,7 @@ function H.fstack_camp_has_creeps(me, c, clock, background, on_site)
 			end
 		end
 		if live then
+			if e.recheck then H.check_returned_pack(e,live,full,reliable,clock,now) end
 			e.clear,e.pending_at,e.killed_at,e.noted = nil,nil,nil,nil
 			e.seen = now
 			-- Do not drop a living pack member on a missed scan.
@@ -1297,6 +1455,7 @@ function H.fstack_camp_has_creeps(me, c, clock, background, on_site)
 		e.pending_at = nil
 	end
 	if e.clear then
+		e.recheck=nil
 		e.pending_at,e.units,e.killed_at = nil,nil,nil
 		c.known_live = false
 		return false
@@ -1312,6 +1471,8 @@ function H.scout_camps(me,now)
 	local minute = math.floor(clock/60)
 	if team ~= state.camp_team or (state.camp_minute and minute < state.camp_minute) then
 		state.camp_memory,state.camp_roster,state.roster_at = {},nil,nil
+		state.pull_traces,state.check_units,state.check_note = {},{},nil
+		state.stack_summary=nil
 		state.camp_team,state.skip_note = team,nil
 	end
 	if minute ~= state.camp_minute then
@@ -1448,9 +1609,9 @@ end
 -- camps to stack around ref, nearest first: own jungle only (option), never a camp known to be empty until :00.
 -- by_path: ranked by walking distance from ref, a long detour (cliff / tree wall in between) is not "near".
 -- Returns the list (each camp gets walk_d) and how many camps are in range before the empty ones are dropped.
-function H.fstack_pick_camps(me, ref, max_d, clock, now, by_path)
+function H.fstack_pick_camps(me, ref, max_d, clock, now, by_path, cursor)
 	local own_only = ui.fstack_own_only == nil or ui.fstack_own_only:Get()
-	local list, n_near, cleared, pending = {}, 0, {}, 0
+	local list, n_near, cleared, pending, skipped = {}, 0, {}, 0, 0
 	for _, c in ipairs(H.fstack_list_camps()) do
 		local d = H.dist2d(ref, c.pos)
 		c.side, c.kind, c.anchor = H.camp_side(c)
@@ -1458,7 +1619,10 @@ function H.fstack_pick_camps(me, ref, max_d, clock, now, by_path)
 		c.distance = d
 		if d <= max_d and (not own_only or side == Entity.GetTeamNum(me)) then
 			n_near = n_near + 1
-			if H.fstack_camp_has_creeps(me, c, clock) and not c.pending then
+			local stocked=H.fstack_camp_has_creeps(me,c,clock)
+			if not cursor and H.camp_record(c,clock).missed then
+				skipped=skipped+1
+			elseif stocked and not c.pending then
 				c.walk_d = d
 				list[#list + 1] = c
 			elseif not c.pending then
@@ -1485,7 +1649,7 @@ function H.fstack_pick_camps(me, ref, max_d, clock, now, by_path)
 		end
 		list = out
 	end
-	return list, n_near, cleared, pending
+	return list, n_near, cleared, pending, skipped
 end
 
 -- Choose the first camp separately from the other routes. The spirits all
@@ -1504,9 +1668,10 @@ function H.plan_forges(me, mp, ref, follow, auto, multi, clock, now, tta, previo
 	local search = wide and ((multi or mid or dire_mid or not follow) and 5400 or 3200) or radius
 	-- Search the usual area first. Only request paths across the rest
 	-- of the map if there is no suitable primary route.
-	local list, nearby, cleared, pending = H.fstack_pick_camps(me, mp, search, clock, now, true)
+	local list, nearby, cleared, pending, skipped = H.fstack_pick_camps(me, mp, search, clock, now, true, not follow)
 	local paths=#list
 	local candidates, first, best = {}, nil, math.huge
+	local obscured
 	for _, c in ipairs(list) do
 		local x = c.anchor and c.anchor[1]
 		local left = mid and (x == -4013 or x == -5024)
@@ -1531,6 +1696,12 @@ function H.plan_forges(me, mp, ref, follow, auto, multi, clock, now, tta, previo
 			rank = 18000 + c.score
 		end
 		local extra = multi and reachable and travel <= 20
+		-- One blind approach is not a clear. Defer this camp for one
+		-- cycle only when a different reachable route is available.
+		if follow and H.camp_record(c,clock).blind_route and not c.visible then
+			if rank and reachable and not obscured and H.fstack_has_exit(c,now) then obscured=c end
+			rank,extra=nil,false
+		end
 		if (rank or extra) and not H.fstack_has_exit(c, now) then
 			rank, extra = nil, false
 		end
@@ -1557,6 +1728,7 @@ function H.plan_forges(me, mp, ref, follow, auto, multi, clock, now, tta, previo
 			end
 		end
 	end
+	if obscured and (not first or best>=30000) then first=obscured end
 	local skip, nearest
 	for _,c in ipairs(cleared) do
 		local d = H.dist2d(c.pos,ref)
@@ -1569,7 +1741,8 @@ function H.plan_forges(me, mp, ref, follow, auto, multi, clock, now, tta, previo
 	if skip then H.skip_clear(skip,clock,now) end
 	if not first then
 		local why="ivp_fs_st_far"
-		if nearby>0 and #cleared==nearby then why="ivp_fs_st_empty"
+		if skipped>0 then why="ivp_fs_rotate"
+		elseif nearby>0 and #cleared==nearby then why="ivp_fs_st_empty"
 		elseif pending>0 and paths==0 then why="ivp_fs_st_check"
 		elseif nearby>#cleared and paths==0 then why="ivp_fs_st_route" end
 		H.fstack_dbg("search",string.format("(%d,%d) total=%d clear=%d checking=%d routes=%d",
@@ -1603,8 +1776,10 @@ function H.check_routes(fs, me, mp, clock, now, tta, follow)
 		-- Never release a spirit that has already started pulling a pack out of view.
 		local before_hit = not st or not (st.aggro_at or st.ord_at or st.launched_at)
 		local manual = now - (state.fstack_user_at[f] or -99) < (fs.auto and 12 or 5)
-		if p and not manual and before_hit and not H.fstack_camp_has_creeps(me,c,clock,false,H.dist2d(p,c.pos)<=550) then
-			H.skip_clear(c,clock,now)
+		local stocked = not p or manual or not before_hit or H.fstack_camp_has_creeps(me,c,clock,false,H.dist2d(p,c.pos)<=550)
+		local missed = follow and H.camp_record(c,clock).missed
+		if p and not manual and before_hit and (not stocked or missed) then
+			if not missed then H.skip_clear(c,clock,now) end
 			local radius = (tta - 0.35) * H.forge_speed(f) / 1.12
 			local choices = follow and radius > 0 and H.fstack_pick_camps(me, p, radius, clock, now, true) or {}
 			local target
@@ -1624,13 +1799,13 @@ function H.check_routes(fs, me, mp, clock, now, tta, follow)
 				end
 				used[target.key] = true
 				fs.camps[k], fs.geo[k], fs.ord_at[f] = target, nil, nil
-				H.fstack_dbg("reroute"..k, string.format("camp %d empty, redirect to (%.0f, %.0f)", k, target.pos.x, target.pos.y))
+				H.fstack_dbg("reroute"..k, string.format("camp %d %s, redirect to (%.0f, %.0f)", k, missed and "missed" or "empty", target.pos.x, target.pos.y))
 			else
 				fs.assign[f], state.reserved[f] = nil, nil
 				-- Keep the exit independent of the assignment until the unit
 				-- actually clears the box, even if the key is released.
 				state.exits[f]={camp=c,spawn=fs.spawn}
-				H.fstack_dbg("reroute"..k, string.format("camp %d empty, released before checking spare routes", k))
+				H.fstack_dbg("reroute"..k, string.format("camp %d %s, released before checking spare routes", k,missed and "missed" or "empty"))
 			end
 		end
 	end
@@ -1765,13 +1940,19 @@ function H.fstack_open(p, r)
 end
 
 -- Find a short escape from the box, avoiding trees and adjacent camps.
-function H.wait_outside(c,p,avoid)
+function H.wait_outside(c,p,avoid,inspect)
 	local a=math.atan(p.y-c.pos.y,p.x-c.pos.x)
 	local closest,score=nil,math.huge
 	local function candidate(x,y,extra)
 		local dst=Vector(x,y,H.ground_z(x,y,c.pos.z))
 		if H.fstack_in_box(c,dst) or not H.fstack_open(dst,48) then return end
 		local value=H.dist2d(p,dst)+extra
+		if inspect then
+			-- A long, offset trigger may have its nearest corner well
+			-- outside vision range of the actual neutral spawn.
+			local radius=H.dist2d(c.pos,dst)
+			value=value+radius*0.65+math.max(0,radius-550)*3
+		end
 		if avoid and H.dist2d(dst,avoid)<125 then value=value+1200 end
 		if value>=score then return end
 		for _,other in ipairs(state.camp_roster or {}) do
@@ -1798,7 +1979,7 @@ function H.wait_outside(c,p,avoid)
 			candidate(c.pos.x+dx*dist,c.pos.y+dy*dist,10)
 		end
 	end
-	ring(b and 175 or 320)
+	ring(inspect and 90 or (b and 175 or 320))
 	-- A ring of trees may cover the usual waiting distance.
 	if not closest or (avoid and H.dist2d(closest,avoid)<125) then
 		if b then ring(100) end
@@ -1965,7 +2146,7 @@ end
 -- pull direction for a camp: open ground first (no trees / cliffs where the pack has to walk), then as close as
 -- possible to the hero's side (the forges come from there). need = open length wanted past the box border.
 -- Returns dx, dy and the open length along that line (narrow, wide).
-function H.fstack_pull_dir(me, ctx, mp, now, need, camps)
+function H.fstack_pull_dir(me, ctx, mp, now, need, camps, planned)
 	local cpos = ctx.pos
 	local bx, by, bl = H.norm2d(mp.x - cpos.x, mp.y - cpos.y)
 	if bl < 150 then
@@ -1990,13 +2171,32 @@ function H.fstack_pull_dir(me, ctx, mp, now, need, camps)
 			q = 0.6 * d.narrow / need
 		end
 		if d.trees then q = q - 1.15 end
+		-- Two unobstructed exits can cross between adjacent Dire camps.
+		-- Compare the actual paths, including the first 400 units where
+		-- the trailing creeps are still leaving the box.
+		if planned then
+			for _,other in ipairs(planned) do
+				local x,y=cpos.x-other.pos.x,cpos.y-other.pos.y
+				if x*x+y*y<3300*3300 then
+					local gap=800
+					for step=0,1800,150 do
+						local px,py=x+step*d.dx,y+step*d.dy
+						local forward=H.clamp(px*other.dx+py*other.dy,0,1800)
+						local sx,sy=px-forward*other.dx,py-forward*other.dy
+						gap=math.min(gap,math.sqrt(sx*sx+sy*sy))
+					end
+					q=q-0.8*H.clamp((650-gap)/550,0,1)
+				end
+			end
+		end
 		-- Adjacent camps must not send both packs down the same passage.
 		for _, other in ipairs(camps or {}) do
 			if other ~= ctx then
 				local x, y = other.pos.x - cpos.x, other.pos.y - cpos.y
 				local along, side = x * d.dx + y * d.dy, math.abs(x * d.dy - y * d.dx)
-				if along > 0 and along < 2050 and side < 850 then
+				if along > 0 and along < (planned and 2350 or 2050) and side < 850 then
 					q = q - 0.36 * (1 - side / 850)
+					if planned and side<500 then q=q-0.75*(1-side/500) end
 				end
 			end
 		end
@@ -2038,32 +2238,80 @@ function H.fstack_pull_dir(me, ctx, mp, now, need, camps)
 	return best.dx, best.dy, best.narrow, best.wide
 end
 
--- The safe spot outside a camp may be on the other side of a vision
--- blocker. Approach from the exit side once, with time to get back out.
-local function sight_step(c,p,speed,left)
+-- The nearest safe corner of evil_5 can be behind the southern trees.
+-- Stage on the open pull ray before the short sight check instead.
+local function sight_gate(c,g,p,speed,tta,now)
+	if not c.dire_mid or tta<0.25 or g.looked or g.revealed then return end
+	if g.gate then
+		if g.corner and H.dist2d(p,g.corner)>100 and tta>1.55 then return g.corner end
+		g.corner=nil
+		return g.gate
+	end
+	if tta<1.20 then return end
+	if now<(g.gate_retry or 0) then return end
+	g.gate_retry=now+0.40
+	local d=H.dist2d(c.pos,p)
+	local dot=(p.x-c.pos.x)*c.dx+(p.y-c.pos.y)*c.dy
+	if d<950 and dot>0.80*d then return end
+	local r=c.exit+105
+	local x,y=c.pos.x+c.dx*r,c.pos.y+c.dy*r
+	local dst=Vector(x,y,H.ground_z(x,y,c.pos.z))
+	if H.fstack_in_box(c,dst) or not H.fstack_open(dst,55) then return end
+	local walk=H.dist2d(p,dst)
+	if walk>speed*(tta+1.4) then return end
+	g.gate=dst
+	return dst
+end
+
+-- Move the assigned spirit itself into vision. Reserve a walkable way
+-- back out of the spawn area even if the neutral scan stays empty.
+local function sight_step(c,p,speed,left,r,avoid,now)
 	local dx,dy,dist=H.norm2d(p.x-c.pos.x,p.y-c.pos.y)
-	if dist<380 or dist>1450 then return end
-	local function step(ux,uy)
-		local r = c.box and 340 or 425
-		local x,y=c.pos.x+ux*r,c.pos.y+uy*r
-		local goal=Vector(x,y,H.ground_z(x,y,c.pos.z))
-		if not H.fstack_open(goal,55) then return end
-		local walk=H.dist2d(p,goal)
-		if walk<55 or walk>dist or (goal.x-p.x)*dx+(goal.y-p.y)*dy>=0 then return end
-		for i=1,math.ceil(walk/75)-1 do
-			local t=i*75/walk
-			local a,b=p.x+(x-p.x)*t,p.y+(y-p.y)*t
-			if not H.fstack_open(Vector(a,b,H.ground_z(a,b,c.pos.z)),55) then return end
-		end
+	if dist<r+18 or dist>1450 then return end
+	local around
+	local function budget(goal,walk)
 		local outside=H.wait_outside(c,goal)
 		if not outside then return end
 		local available=left-H.dist2d(goal,outside)/speed-1.35-H.latency()*2
 		if available<walk/speed+0.15 then return end
-		return goal,math.min(available,walk/speed+0.55+H.latency())
+		return goal,math.min(available,walk/speed+0.68+H.latency()),available
 	end
-	local goal,duration=step(dx,dy)
-	if goal then return goal,duration end
-	if dx*c.dx+dy*c.dy>0.45 then return step(c.dx,c.dy) end
+	local function step(ux,uy,r)
+		local x,y=c.pos.x+ux*r,c.pos.y+uy*r
+		local goal=Vector(x,y,H.ground_z(x,y,c.pos.z))
+		if (avoid and H.dist2d(goal,avoid)<90) or not H.fstack_open(goal,55) then return end
+		local walk=H.dist2d(p,goal)
+		if walk<28 or walk>dist or (goal.x-p.x)*dx+(goal.y-p.y)*dy>=0 then return end
+		for i=1,math.ceil(walk/75)-1 do
+			local t=i*75/walk
+			local a,b=p.x+(x-p.x)*t,p.y+(y-p.y)*t
+			if not H.fstack_open(Vector(a,b,H.ground_z(a,b,c.pos.z)),55) then
+				around=around or goal
+				return
+			end
+		end
+		return budget(goal,walk)
+	end
+	local goal,duration,available=step(dx,dy,r)
+	if goal then return goal,duration,available end
+	if dx*c.dx+dy*c.dy>0.45 then
+		goal,duration,available=step(c.dx,c.dy,r)
+		if goal then return goal,duration,available end
+	end
+	local a=math.atan(dy,dx)
+	for _,turn in ipairs({0.36,-0.36,0.70,-0.70,1.05,-1.05}) do
+		goal,duration,available=step(math.cos(a+turn),math.sin(a+turn),r)
+		if goal then return goal,duration,available end
+	end
+	-- A tree can obstruct every straight line from the same starting
+	-- position. Let the unit path around it if there is enough time.
+	if around and not avoid and left>5 then
+		local dst={pos=around}
+		dst.key="sight:"..H.fstack_camp_key(dst)
+		local length,blocked=H.fstack_path_len(p,dst,now)
+		local direct=H.dist2d(p,around)
+		if not blocked then return budget(around,math.max(direct,length or direct*1.35+150)) end
+	end
 end
 
 -- Normal stacking, one forge per camp:
@@ -2086,6 +2334,7 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 		manual = state.fstack_on == true
 	end
 	local auto = (not manual) and ui.fstack_auto ~= nil and ui.fstack_auto:Get()
+	state.check_enabled = (manual or auto) and not dead
 	local clock = H.dota_clock(now)
 	local fs = state.fstack
 	local assigned = fs and fs.committed and fs.confirmed and next(fs.assign) ~= nil
@@ -2117,6 +2366,13 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 	if fs and (fs.spawn ~= spawn or fs.team ~= Entity.GetTeamNum(me)) then
 		state.fstack, fs, state.invoke_q = nil, nil, nil
 		assigned = false
+	end
+	-- Do not lock in the same camp for the next minute while a returning
+	-- spirit is still checking this spawn. This never delays the pull itself.
+	if not fs and clock%60 < 9 and spawn > clock then
+		for _,t in pairs(state.pull_traces) do
+			if t.spawn==spawn-60 then return end
+		end
 	end
 	-- The hero may be busy while already assigned spirits finish this minute's pull.
 	local busy = dead or finishing or in_combo or H.ext_farm_active(now)
@@ -2216,18 +2472,21 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 		if #forges == 0 then return end
 	end
 	local ctxs = {}
+	local separate=multi and fs.team==3 and #fs.camps>1 and
+		(#forges>=2 or math.min(q,e)>=4 or (state.last_group_size or 0)>=2)
 	for k, c in ipairs(fs.camps) do
 		local g = fs.geo[k]
-		if not g or (not fs.committed and tta > 0 and now - (g.at or 0) >= 0.5) then
+		if not g or (separate and not g.separate and not fs.confirmed)
+			or (not fs.committed and tta > 0 and now - (g.at or 0) >= 0.5) then
 			-- open ground wanted past the box border: the hold distance (creeps' attack range) + room to back off
 			local r_max = g and g.r_max or 300
 			local need = H.clamp(r_max + 100, 300, 700) + 310
-			local dx, dy, run, wide = H.fstack_pull_dir(me, c, mp, now, need, fs.camps)
+			local dx, dy, run, wide = H.fstack_pull_dir(me, c, mp, now, need, fs.camps, separate and ctxs)
 			if not g then
 				H.fstack_dbg("geo" .. k, string.format("camp %d (%.0f, %.0f): pull line %.0f deg, open %.0f (wide %.0f), need %.0f",
 					k, c.pos.x, c.pos.y, math.deg(math.atan(dy, dx)), run, wide, need))
 			end
-			g = { dx = dx, dy = dy, run = run, at = now, r_max = g and g.r_max or nil }
+			g = { dx = dx, dy = dy, run = run, at = now, separate=separate, r_max = g and g.r_max or nil }
 			fs.geo[k] = g
 		end
 		local cpos = c.pos
@@ -2375,14 +2634,16 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 		return
 	end
 	fs.committed = true
-	-- After the spawn, send survivors out along the open ray once. Do not start a new attack.
+	-- A returning verifier must not first be sent farther down the pull ray.
 	if to_spawn <= -0.10 then
 		if not fs.released then
 			fs.released = true
 			for _, f in ipairs(forges) do
 				local k = fs.assign[f]
 				local ctx = k and ctxs[k]
-				if ctx and state.reserved[f] and state.reserved[f] >= now - 0.5 then
+				local st = fs.fst[f]
+				local verify = state.check_enabled and st and (st.launched_at or st.aggro_at)
+				if not verify and ctx and state.reserved[f] and state.reserved[f] >= now - 0.5 then
 					local dist = math.max(50, ctx.run - 50)
 					local x, y = ctx.edge.x + ctx.dx * dist, ctx.edge.y + ctx.dy * dist
 					local p = Vector(x, y, H.ground_z(x, y, ctx.pos.z))
@@ -2536,6 +2797,39 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 		end
 		return p
 	end
+	-- The straight approach from Dire mid to the north camp runs through
+	-- the other pack. Pass its east or west edge before aiming at the gate.
+	local function pass_mid(f,k,p,dst)
+		local g=fs.geo[k]
+		if g.passed_mid or tta<1.6 then return dst end
+		if g.pass_point then
+			if H.dist2d(p,g.pass_point)>85 then return g.pass_point end
+			g.passed_mid,g.pass_point,fs.ord_at[f]=true,nil,nil
+			return dst
+		end
+		local mid
+		for _,j in ipairs(active) do
+			if j~=k and ctxs[j].dire_mid then mid=ctxs[j] break end
+		end
+		if not mid then return dst end
+		local m=mid.pos
+		if p.y>=m.y or dst.y<=m.y then return dst end
+		local crossing=p.x+(dst.x-p.x)*(m.y-p.y)/(dst.y-p.y)
+		if math.abs(crossing-m.x)>=490 then return dst end
+		local side=crossing>=m.x and 1 or -1
+		local budget=(tta+0.25)*H.forge_speed(f)
+		for _,offset in ipairs({535,475,600,-535,-475,-600}) do
+			local x=m.x+side*offset
+			local corner=Vector(x,m.y,H.ground_z(x,m.y,m.z))
+			if H.fstack_open(corner,64) and not H.fstack_in_box(mid,corner)
+				and H.dist2d(p,corner)+H.dist2d(corner,dst)<budget then
+				g.pass_point=corner
+				H.fstack_dbg("pass"..k,string.format("camp %d around mid via (%.0f,%.0f)",k,x,m.y))
+				return corner
+			end
+		end
+		return dst
+	end
 	local function move(f, st, dst, min_gap, min_d)
 		local pf = Entity.GetAbsOrigin(f)
 		local last = fs.ord_at[f] or -99
@@ -2577,6 +2871,22 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 	end
 	local function scout_point(ctx,g,pf)
 		local inside=H.fstack_in_box(ctx,pf)
+		local gate=sight_gate(ctx,g,pf,H.forge_speed(),tta,now)
+		if gate then
+			local along=(pf.x-ctx.pos.x)*ctx.dx+(pf.y-ctx.pos.y)*ctx.dy
+			if along < -100 and tta>1.55 and H.dist2d(pf,ctx.pos)<1300 then
+				-- Do not cut through the pack when approaching from the lane.
+				local sx=ctx.dx<0 and -1 or 1
+				local side=Vector(ctx.pos.x+sx*485,ctx.pos.y-25,ctx.pos.z)
+				if not g.corner and H.fstack_open(side,60) then g.corner=side end
+				if g.corner then gate=g.corner end
+			end
+			if not g.gate_sent then
+				g.gate_sent,g.wait_spot=true,nil
+				H.fstack_dbg("gate"..ctx.pos.x,string.format("Dire mid staging (%.0f,%.0f) from (%.0f,%.0f)",gate.x,gate.y,pf.x,pf.y))
+			end
+			return gate
+		end
 		-- Approach along the planned side while there is time to walk
 		-- around the camp. Never cross it to seek vision at attack time.
 		if not inside and not g.wait_spot and tta>3 then
@@ -2647,7 +2957,7 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 			end
 			-- A lost first move inside the box costs the back row its exit.
 			-- Retry straight once before trying the usual diagonal detour.
-			if ctx.radiant_pair and along<0 and st.aggro_at and not st.exit_retry
+			if ((ctx.radiant_pair and along<0) or (separate and along<80)) and st.aggro_at and not st.exit_retry
 				and now-st.aggro_at<0.7 and now-st.advanced>=0.27+H.latency() then
 				st.exit_retry,st.advanced,st.dst=true,now,nil
 				return st.way
@@ -2749,23 +3059,69 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 			end
 			-- Time the vision pass to reach firing range just before the order.
 			-- Never treat a missing target in fog as a confirmed clear.
-			if not near_cr and not g.looked and not fs.fst[f] and tta>0.05
-				and now >= (g.sight_retry or 0) and tta<=H.clamp((H.dist2d(pf,ctx.pos)-310)/speed+0.45,0.95,4.0) then
-				g.sight_retry=now+0.22
+			local d_camp=H.dist2d(pf,ctx.pos)
+			-- A missing target is a reason to walk closer, including after a
+			-- brief glimpse. Don't require an ally to light up the camp.
+			local inner=d_camp<260 and tta<=0.42
+			local deeper=inner or (d_camp<395 and tta<=0.85)
+			local lost=g.revealed and not near_cr
+			local retry=g.look and not near_cr and now>=g.look_until-0.18
+				and H.dist2d(pf,g.look)>75 and not g.sight_detour
+			local approaching_gate=g.gate and H.dist2d(pf,g.gate)>230 and tta>0.68
+			local advance=not g.looked or (deeper and not g.deep) or (inner and not g.inner) or lost or retry
+			if not near_cr and not approaching_gate and advance and not fs.fst[f]
+				and (tta>0.05 or (tta> -1.85 and to_spawn>4.65))
+				and now >= (g.sight_retry or 0) and tta<=H.clamp((d_camp-310)/speed+0.78,0.95,4.0) then
+				g.sight_retry=now+0.18
 				local _,full=H.farm_camp_visibility(ctx.pos,ctx.box)
 				if not full and not fs.camps[k].empty then
-					local goal,duration=sight_step(ctx,pf,speed,to_spawn)
+					local goal,duration,budget
+					local radius=inner and 105 or deeper and 230 or 340
+					if ctx.dire_mid and g.gate and d_camp<730 and H.dist2d(pf,g.gate)>230 and not retry and not inner then
+						-- From the side of the tree line the radial step can
+						-- hit a trunk. Aim at a point on the verified exit.
+						local r=deeper and 230 or 315
+						local x,y=ctx.pos.x+ctx.dx*r,ctx.pos.y+ctx.dy*r
+						local dst=Vector(x,y,H.ground_z(x,y,ctx.pos.z))
+						local walk=H.dist2d(pf,dst)/speed
+						if walk<to_spawn-3.85 and H.fstack_open(dst,55) then
+							goal,duration=dst,math.min(2.15,walk+0.65)
+						end
+					end
+					if not goal then goal,duration,budget=sight_step(ctx,pf,speed,to_spawn,radius,retry and g.look,now) end
 					if goal then
+						if retry then g.sight_detour=true end
+						if inner then g.inner=true end
+						if deeper then
+							g.deep,g.probe_hp=true,g.probe_hp or Entity.GetHealth(f)
+							-- Reserve time for a root before breaking off the final approach.
+							duration=math.min(budget or to_spawn-3.25,math.max(duration,math.min(to_spawn-3.25,2.4)))
+						end
+						g.revealed=nil
 						g.looked,g.look,g.look_until,fs.ord_at[f]=true,goal,now+duration,nil
-						H.fstack_dbg("sight"..k,string.format("camp %d checking vision from %.0f, %.2fs budget",
-							k,H.dist2d(pf,ctx.pos),duration))
+						H.fstack_dbg("sight"..k,string.format("camp %d checking vision from %.0f to %.0f, %.2fs budget",
+							k,d_camp,H.dist2d(goal,ctx.pos),duration),0.12)
 					end
 				end
 			end
 			-- The adjusted shot time can be later than the nominal one.
 			-- Keep the revealed camp in view until the shot is ordered.
 			-- The original return deadline still applies whenever vision drops.
-			local leave_blind=g.look and not near_cr and (now>=g.look_until or tta<=-0.65)
+			if ctx.dire_mid and g.gate and not g.look and near_cr and not fs.fst[f]
+				and not g.revealed and d_camp<=530 and tta<=1.65 then
+				-- The pack can show up while rounding the trees. The usual
+				-- ranged holding point would take us straight back into fog.
+				local x,y=ctx.pos.x+ctx.dx*380,ctx.pos.y+ctx.dy*380
+				local dst=Vector(x,y,H.ground_z(x,y,ctx.pos.z))
+				local along=(pf.x-ctx.pos.x)*ctx.dx+(pf.y-ctx.pos.y)*ctx.dy
+				if along>90 and H.fstack_open(dst,55) then
+					g.look,g.looked,g.look_until,g.revealed=dst,true,now+math.max(0.55,tta+0.6),true
+					fs.ord_at[f]=nil
+					H.fstack_dbg("revealed"..k,string.format("camp %d gate revealed %d at %.0f",k,#pick,d_camp))
+				end
+			end
+			local leave_blind=g.look and not near_cr and (now>=g.look_until or to_spawn<=3.35
+				or tta<=(g.deep and -2.75 or ctx.dire_mid and -1.78 or -0.65))
 			if g.look and near_cr and not g.revealed then
 				g.revealed=true
 				-- Keep sight without walking deeper into the pack while
@@ -2775,7 +3131,16 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 					-- The pack appeared during the normal approach. Let the
 					-- regular firing spot use the unit's full attack range.
 					g.look,g.looked=nil,nil
-				elseif d>390 then
+				elseif d<=390 and dcr<=rng-20 and H.dist2d(g.look,ctx.pos)<d-65 and tta> -0.5 then
+					-- The target appeared before we reached the search point.
+					-- Stay just inside vision instead of continuing to the centre.
+					local r=math.max(65,d-48)
+					local stop=Vector(ctx.pos.x+x*r,ctx.pos.y+y*r,pf.z)
+					if H.fstack_open(stop,45) then
+						g.look,fs.ord_at[f]=stop,nil
+						move(f,nil,stop,0.10,15)
+					end
+				elseif d>390 and not (ctx.dire_mid and g.gate and H.dist2d(pf,g.gate)>230) then
 					local r=math.min(425,d-45)
 					local stop=Vector(ctx.pos.x+x*r,ctx.pos.y+y*r,ctx.pos.z)
 					if H.fstack_open(stop,55) then
@@ -2866,6 +3231,11 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 					-- and repeatedly returned at :58.5. Shift the impact later.
 					local window_out = H.clamp(crossing + 1.95, 4.35, 5.25)
 					delay = H.clamp(60 - atk_sec - window_out, 0, 1.65)
+				elseif separate and not ctx.dire_mid and not ctx.dire_north and ctx.exit<=560 and #pick<=3
+					and slowest>=300 and ctx.r_max>=300 and walk<=1 then
+					-- A fast melee escort can return early even if the front
+					-- neutral attacks from range. Keep the final walk separate.
+					delay=H.clamp(60-atk_sec-H.clamp(crossing+2.9,4.7,5.25),0,1.35)
 				elseif ctx.dire_mid and walk <= 1.05 and #ctx.creeps<=5 and ctx.r_max>=300 and slowest<300 then
 					-- Slow ranged groups can spend the start of the pull firing
 					-- or rooting the spirit. Leave them a longer crossing window.
@@ -2920,10 +3290,11 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 				elseif ctx.exit > rng - 50 and walk > 0 then
 					delay = 0
 				end
-				if ctx.radiant_pair and walk<=2 and #pick>0 then
+				if (ctx.radiant_pair or ctx.dire_north or ctx.dire_mid) and walk<=2 and #pick>0 then
 					local prev=state.pull_timing[fs.camps[k].key]
 					if prev and math.abs(fs.spawn-prev.spawn-60)<0.2 and prev.dx*ctx.dx+prev.dy*ctx.dy>0.96
 						and ((dense and math.abs(prev.count-#pick)<=math.max(2,prev.count*0.25))
+							or ((ctx.dire_north or ctx.dire_mid) and math.abs(prev.seen-#pick)<=1)
 							or (g.revealed and prev.partial and math.abs(prev.seen-#pick)<=1)) then
 						adjust=prev.adjust
 						delay=math.max(0,delay-adjust)
@@ -2932,6 +3303,10 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 			end
 			-- Large spawn boxes can put the safe waiting spot well outside attack
 			-- range. Budget the final approach as well as the projectile flight.
+			-- At close range the front ancient can already be following
+			-- the spirit. Avoid sending it back before the long box clears.
+			if g.deep and ctx.ancients and ctx.exit>=600 and cr and dcr<300
+				and #ctx.creeps<=4 and ui.adapt:Get() then delay=math.min(1.70,delay+0.24) end
 			local order_in = tta + delay
 			if cr and walk > 0 then
 				order_in = math.min(order_in, hit_in + delay - lead - math.min(2.2, walk))
@@ -2949,8 +3324,10 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 			if (order_in > 0 or (g.look and not cr)) and not fs.fst[f] then
 				next_impact = math.min(next_impact or math.huge, hit_in + delay)
 				if near_cr and not g.look then spot = H.fstack_stage_step(ctx, g, pf, spot, now) end
-				if H.dist2d(pf, spot) > 60 then
-					move(f, nil, spot, 0.30, 60)
+				if separate and ctx.dire_north and not g.look then spot=pass_mid(f,k,pf,spot) end
+				local arrival=g.look and 24 or 60
+				if H.dist2d(pf, spot) > arrival then
+					move(f, nil, spot, 0.30, arrival)
 				elseif not H.fstack_in_box(ctx,pf) and (NPC.IsAttacking(f) or NPC.IsRunning(f)) and now - (fs.ord_at[f] or -99) > 0.35 then
 					H.fstack_order(player, f, Enum.UnitOrder.DOTA_UNIT_ORDER_HOLD_POSITION, nil, pf)
 					fs.ord_at[f] = now
@@ -2960,7 +3337,7 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 				if not st then
 					g.look=nil
 					st = { mode = "hit", tries = 0 }
-					if ctx.radiant_pair then
+					if ctx.radiant_pair or ctx.dire_mid or ctx.dire_north then
 						st.seen,st.adjust,st.partial=#pick,adjust,g.revealed
 					end
 					if dense then
@@ -2977,6 +3354,9 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 				end
 				-- The back row sometimes appears only as the spirit walks
 				-- into range. Keep the largest observed pack for feedback.
+				if ctx.dire_mid or ctx.dire_north then
+					st.pack=math.max(st.pack or 0,#ctx.creeps)
+				end
 				if ctx.radiant_pair and #ctx.creeps>=(ctx.ancients and 6 or 10) then
 					st.pack=math.max(st.pack or 0,#ctx.creeps)
 					st.dense_upper=not ctx.ancients
@@ -2989,7 +3369,9 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 				end
 				if not cr and not st.ord_at and not st.launched_at and not st.aggro_at and st.mode=="hit" then
 					st.mode,st.blind,st.ord_at,st.target,st.dst="pull",true,nil,nil,nil
-					H.fstack_dbg("missing"..k,"camp "..k.." no target, waiting outside")
+					local center,full=H.farm_camp_visibility(ctx.pos,ctx.box)
+					H.fstack_dbg("missing"..k,string.format("camp %d no target from (%.0f,%.0f), center=%s full=%s probe=%s, waiting outside",
+						k,pf.x,pf.y,tostring(center),tostring(full),tostring(g.looked==true)))
 				end
 				if (st.blind or st.late) and cr and to_spawn > walk + lead + 1.15 and not st.launched_at then
 					st.mode, st.blind, st.late, st.held = "hit", nil, nil, false
@@ -3061,15 +3443,26 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 						end
 					else
 						if cr and walk + lead + 1.15 < to_spawn then
-							st.watch_at = now + walk + H.shot_lead(f, 0) - 0.10
-							st.impact_wait, st.responded = walk + lead + 0.14, false
-							attack(f, st, cr, ctx)
-							H.fstack_dbg("hit" .. k, string.format("camp %d attack at %.0f (range %.0f, walk %.2fs), %.2fs to spawn", k, dcr, rng, walk, to_spawn), 0.4)
+							-- Do not submit two first attacks on the same tick.
+							-- Keep the second target live until its own order goes out.
+							if not separate or now-(fs.last_attack_at or -99)>=0.055 or to_spawn<2.1 then
+								fs.last_attack_at=now
+								st.watch_at = now + walk + H.shot_lead(f, 0) - 0.10
+								st.impact_wait, st.responded = walk + lead + 0.14, false
+								attack(f, st, cr, ctx)
+								H.fstack_dbg("hit" .. k, string.format("camp %d attack at %.0f (range %.0f, walk %.2fs), %.2fs to spawn", k, dcr, rng, walk, to_spawn), 0.4)
+							end
 						else
 							st.mode, st.held, st.late = "pull", false, true
 							H.fstack_dbg("late_hit" .. k, string.format("camp %d too far: %.0f, %.2fs to spawn", k, dcr, to_spawn))
 						end
 					end
+				elseif st.blind and g.probe_hp and (st.escape or NPC.IsStunned(f) or Entity.GetHealth(f)<g.probe_hp) then
+					-- The pack may already be chasing even before it comes into
+					-- view. Leave along the full route without claiming a hit.
+					st.escape=true
+					local dest=pull_point(ctx,st,pf,k,f)
+					if dest then move(f,st,dest,0.15,32) end
 				elseif (st.blind or st.late) and not st.aggro_at then
 					local outside=scout_point(ctx,g,pf)
 					if H.fstack_in_box(ctx,pf) or H.dist2d(pf,outside)>60 then
@@ -3092,7 +3485,7 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 					-- Remember the initial pack size even as the front row
 					-- leaves vision. A second shot can stall the entire pull.
 					local can_turn = not st.dense_upper
-						and (not st.dense_dire or (not st.rehit_at and to_spawn > 2.55 and #ctx.box_creeps > 0))
+						and (not st.dense_dire or ((st.pack or 0)<8 and not st.rehit_at and to_spawn > 2.55 and #ctx.box_creeps > 0))
 						and (not st.north_melee or (to_spawn > 2.25 and #ctx.box_creeps > 0))
 					if can_turn and st.mode == "pull" and st.aggro_at and to_spawn > 1.20 and not NPC.IsStunned(f)
 						and now - (st.rehit_at or st.aggro_at) >= 0.95 and not H.fstack_in_box(ctx, pf) then
@@ -3152,8 +3545,117 @@ function H.tick_forge_stack(me, in_combo, now, dead)
 end
 
 
--- Retain each camp until the spawn even if its spirit or assignment vanishes.
--- Never count a missed observation or loss of vision as a successful stack.
+-- Compare identities, not the number inside the box at :59. Outgoing
+-- neutrals may still be far away or crossing back through the spawn.
+function H.verify_spawn(me,t,clock,now)
+	local c,f=t.c,t.unit
+	local elapsed=clock-t.spawn
+	local skip
+	if not state.check_enabled then skip="check off"
+	elseif not t.st or not (t.st.launched_at or t.st.aggro_at) then skip="no aggro or shot"
+	elseif not next(t.known) then skip="no visible pack before spawn"
+	elseif not f or elapsed>9 then skip="unavailable"
+	elseif focus_active(f,now) or (state.manual_until[f] or -99)>=now then skip="manual" end
+	if skip then
+		if c.pos then
+			H.fstack_dbg("after"..c.key,string.format("after spawn camp %d (%.0f,%.0f): unsure, %s",
+				t.k,c.pos.x,c.pos.y,skip),0.3)
+		end
+		return true
+	end
+	if elapsed<0.20 or now<(t.verify_at or 0) then return false end
+	t.verify_at=now+0.16
+	local old,inside,fresh=0,0,0
+	local units,ok=H.neutrals(c.pos,2400,Entity.GetTeamNum(me))
+	for _,u in ipairs(units) do
+		local p=Entity.GetAbsOrigin(u)
+		local in_box=p and (c.box and H.farm_point_in_box(p,c.box,0) or (not c.box and H.fstack_in_box(c,p)))
+		if not p then ok=false
+		elseif t.known[u] then
+			old=old+1
+			if in_box then inside=inside+1 end
+		elseif in_box and H.belongs_to_camp(u,c) then
+			fresh=fresh+1
+		end
+	end
+	local center,full=H.farm_camp_visibility(c.pos,c.box)
+	-- Verify the spawn area separately when the far corners are hidden.
+	-- A negative scan in fog, an empty box and stale units are inconclusive.
+	local core=full
+	if center and not full then
+		local _,visible=H.farm_camp_visibility(c.pos,nil)
+		core=visible
+	end
+	local result
+	if ok and old>0 and fresh>0 then
+		result="confirmed"
+	elseif elapsed>=1.15 and ok and core and fresh==0 and old>0
+		and (full or (inside>0 and old>=t.before)) then
+		result="failed"
+	end
+	if not result or t.sample_result~=result or now-(t.view_at or -99)>0.42 then
+		t.sample_result,t.since=result,now
+	end
+	t.view_at=now
+	local done=result and now-t.since>=(result=="confirmed" and 0.12 or 0.52)
+	local alive=H.is_my_forge(me,f)
+	local p=alive and Entity.GetAbsOrigin(f)
+	if done or elapsed>=8 or (not alive and elapsed>=1.5 and not result) then
+		local verdict=done and result or "unsure"
+		H.stack_result(t,H.camp_record(c,clock),verdict,now)
+		H.fstack_dbg("after"..c.key,string.format(
+			"after spawn camp %d (%.0f,%.0f): %s, before=%d old visible=%d inside=%d newly seen in box=%d full vision=%s core=%s",
+			t.k,c.pos.x,c.pos.y,verdict,t.before,old,inside,fresh,tostring(full),tostring(core)),0.3)
+		if p and H.fstack_in_box(c,p) then state.exits[f]={camp=c,spawn=clock+3} end
+		return true
+	end
+	if not p then return false end
+	state.check_units[f],state.reserved[f]=t,now+0.45
+	if result or NPC.IsStunned(f) then return false end
+	local player=Players.GetLocal()
+	if not player then return false end
+	local close=t.dst and H.dist2d(p,t.dst)<100
+	local stalled=false
+	if not t.probe or now-t.probe>=0.60 then
+		stalled=t.probe_pos and H.dist2d(t.probe_pos,p)<40
+		t.probe,t.probe_pos=now,p
+	end
+	local change=t.dst and (stalled or close) and not core and now-t.last_move>0.72
+	-- The spawner has already fired. When the edge is still in fog,
+	-- let the returning Dire spirit provide vision instead of cycling
+	-- through equally blind corners. The normal exit handler moves it out.
+	local closer=t.inspected and not t.center_checked and close and now-t.last_move>=0.6
+	if not core and Entity.GetTeamNum(me)==3 and elapsed>=0.5 and elapsed<7.1 and (not t.inspected or closer)
+		and (close or H.dist2d(c.pos,p)<675) then
+		local a=math.atan(p.y-c.pos.y,p.x-c.pos.x)
+		local radius=closer and 135 or 255
+		for _,turn in ipairs({0,0.42,-0.42,0.85,-0.85}) do
+			local x,y=c.pos.x+math.cos(a+turn)*radius,c.pos.y+math.sin(a+turn)*radius
+			local probe=Vector(x,y,H.ground_z(x,y,c.pos.z))
+			if H.fstack_open(probe,48) and H.dist2d(p,probe)<(7.8-elapsed)*H.forge_speed(f) then
+				H.fstack_order(player,f,Enum.UnitOrder.DOTA_UNIT_ORDER_MOVE_TO_POSITION,nil,probe)
+				t.center_checked=closer
+				t.inspected,t.dst,t.last_move=true,probe,now
+				H.fstack_dbg("inspect"..c.key,string.format("camp %d checking spawn from inside fog",t.k))
+				return false
+			end
+		end
+	end
+	if change and (t.changes or 0)<2 then
+		t.avoid,t.dst,t.changes=t.dst,nil,(t.changes or 0)+1
+	end
+	if not t.dst or (not close and now-t.last_move>0.42 and (stalled or not NPC.IsRunning(f))) then
+		local dst=t.dst or H.wait_outside(c,p,t.avoid,true)
+		if dst and not H.fstack_in_box(c,dst) then
+			H.fstack_order(player,f,Enum.UnitOrder.DOTA_UNIT_ORDER_MOVE_TO_POSITION,nil,dst)
+			t.dst,t.last_move=dst,now
+			H.fstack_dbg("verify"..c.key,string.format("camp %d returning to verify (%.0f,%.0f), known=%d",t.k,dst.x,dst.y,t.before))
+		end
+	end
+	return false
+end
+
+-- Keep a separate snapshot per assignment across the minute rollover.
 function H.trace_pulls(me, now)
 	local fs = state.fstack
 	local traces = state.pull_traces
@@ -3167,14 +3669,16 @@ function H.trace_pulls(me, now)
 				local id = c.key
 				local t = traces[id]
 				if not t or t.spawn ~= fs.spawn then
-					t = {spawn=fs.spawn, c=c, k=k, next_at=0, shown=0, known={}}
+					t = {spawn=fs.spawn, c=c, k=k, next_at=0, shown=0, known={},before=0}
 					traces[id] = t
 				end
 				t.unit, t.st = f, st
 				if not t.sample or now-t.sample>=0.18 then
 					t.sample=now
 					for u,rec in pairs(fs.cobs) do
-						if rec.camp==k then t.known[u]=true end
+						if rec.camp==k and not t.known[u] then
+							t.known[u],t.before=true,t.before+1
+						end
 					end
 				end
 			end
@@ -3184,34 +3688,30 @@ function H.trace_pulls(me, now)
 	for id,t in pairs(traces) do
 		local left = t.spawn - clock
 		local redirected = fs and fs.spawn==t.spawn and fs.assign[t.unit] and fs.camps[fs.assign[t.unit]].key ~= id
-		if redirected or left < -2.5 or left > 12 then
+		if redirected or left > 12 then
+			if state.check_units[t.unit]==t then state.check_units[t.unit]=nil end
 			traces[id] = nil
 		elseif left <= 0 then
-			-- A clear box at :59.9 doesn't prove a spawn. Look for both
-			-- previously tracked units and newly visible ones after :00.
-			if left<=-0.35 and now>=t.next_at then
-				t.next_at=now+0.25
-				local c,old,fresh,inside=t.c,0,0,0
-				for _,u in ipairs(H.neutrals(c.pos,2200,Entity.GetTeamNum(me))) do
-					local p=Entity.GetAbsOrigin(u)
-					local in_box=p and (c.box and H.farm_point_in_box(p,c.box,0) or (not c.box and H.fstack_in_box(c,p)))
-					if t.known[u] then
-						old=old+1
-						if in_box then inside=inside+1 end
-					elseif in_box and H.belongs_to_camp(u,c) then
-						fresh=fresh+1
-					end
+			if state.check_enabled and not t.counted and t.st then
+				t.counted=true
+				local s=state.stack_summary
+				if not s or s.spawn~=t.spawn then
+					s={spawn=t.spawn,deadline=now+8.25,until_at=now+9.75}
+					state.stack_summary=s
 				end
-				local shot=t.st and (t.st.launched_at or t.st.aggro_at)
-				local both=shot and old>0 and fresh>0
-				if both or left<=-1.65 then
-					local _,full=H.farm_camp_visibility(c.pos,c.box)
-					H.fstack_dbg("after"..id,string.format(
-						"after spawn camp %d (%.0f,%.0f): %s, old visible=%d inside=%d newly seen in box=%d full vision=%s",
-						t.k,c.pos.x,c.pos.y,both and "both groups seen" or (shot and "unconfirmed" or "no confirmed attack"),
-						old,inside,fresh,tostring(full)),0.3)
-					traces[id]=nil
-				end
+				s[t.k]=(t.st.launched_at or t.st.aggro_at) and t.before>0 and "pending" or "unsure"
+			end
+			if state.check_enabled and t.st and t.st.blind and not t.st.aggro_at
+				and not t.st.launched_at and t.before==0 and H.is_my_forge(me,t.unit)
+				and not select(2,H.farm_camp_visibility(t.c.pos,t.c.box)) then
+				H.camp_record(t.c,clock).blind_route=true
+				state.check_note={key="ivp_fs_fog_route",k=t.k,until_at=now+2.6}
+				H.fstack_dbg("fogroute"..id,string.format("camp %d (%.0f,%.0f) no sight, prefer another route for one minute",
+					t.k,t.c.pos.x,t.c.pos.y))
+			end
+			if H.verify_spawn(me,t,clock,now) then
+				if state.check_units[t.unit]==t then state.check_units[t.unit]=nil end
+				traces[id]=nil
 			end
 		elseif now >= t.next_at or left < 0.22 then
 			t.next_at = now + 0.14
@@ -3299,14 +3799,17 @@ local function update()
 		end
 	end
 	if GameRules.IsPaused() then return end
+	if #history>0 and H.dota_clock(now)%60<48 then flush_history() end
 	if state.now and state.now > now + 0.5 then reset_state() state.me = me end
 	state.now = now
 	H.scout_camps(me,now)
 	local dead = not Entity.IsAlive(me)
 	if dead then
 		state.invoke_q, state.fstack_note = nil, nil
+		state.check_enabled,state.check_units=false,{}
 		local fs = state.fstack
 		if not fs or not fs.confirmed or not next(fs.assign) then
+			state.pull_traces={}
 			state.fstack = nil
 			H.tick_exits(me,now)
 			return
@@ -3358,7 +3861,8 @@ local function allow_helper_order(data)
 	local fs, f = state.fstack, data.npc
 	local exit=f and state.exits and state.exits[f]
 	local assigned = f and fs and fs.confirmed and not fs.released and fs.assign[f]
-	if not f or (not state.manual_focus[f] and not exit and not assigned) then return true end
+	local checking=f and state.check_units[f]
+	if not f or (not state.manual_focus[f] and not exit and not assigned and not checking) then return true end
 	if data.orderIssuer == Enum.PlayerOrderIssuer.DOTA_ORDER_ISSUER_HERO_ONLY then return true end
 	local me = Heroes.GetLocal()
 	if not me or me ~= state.me or NPC.GetUnitName(me) ~= K.HERO_NAME or not H.is_my_forge(me, f) then return true end
@@ -3368,6 +3872,7 @@ local function allow_helper_order(data)
 		return false
 	end
 	if exit then return exit.safe_at~=nil or H.dota_clock(now)>=exit.spawn end
+	if checking and now<=(state.reserved[f] or -99) then return false end
 	if not assigned or now > (state.reserved[f] or -99) or H.dota_clock(now) >= fs.spawn then return true end
 	local k = fs.assign[f]
 	H.fstack_dbg("helper"..k, "camp "..k.." retained spirit during "..tostring(data.identifier).." order", 3)
@@ -3393,7 +3898,11 @@ local function player_order(data, attacks_only)
 	if attacks_only and not focus then return true end
 	local now = GameRules.GetGameTime()
 	H.note_invis(data, me, now)
-	if not focus and data.npc and R.sent_at[data.npc] and now - R.sent_at[data.npc] < 0.05 and now >= R.sent_at[data.npc] and id == "" then return true end
+	if not focus and data.npc and R.sent_at[data.npc] and now - R.sent_at[data.npc] < 0.05 and now >= R.sent_at[data.npc] and id == "" then
+		local check=state.check_units[data.npc]
+		if not check or (data.order==Enum.UnitOrder.DOTA_UNIT_ORDER_MOVE_TO_POSITION and data.position and check.dst
+			and H.dist2d(data.position,check.dst)<15) then return true end
+	end
 	if data.npc == me or (data.ability and not data.npc)
 		or data.orderIssuer == Enum.PlayerOrderIssuer.DOTA_ORDER_ISSUER_HERO_ONLY then
 		state.hero_order_at = now
@@ -3461,6 +3970,10 @@ local function player_order(data, attacks_only)
 	if #forges > 0 and (not hero_too or id == "") then
 		for _, u in ipairs(forges) do
 			state.fstack_user_at[u] = now
+			for key,t in pairs(state.pull_traces) do
+				if t.unit==u then state.pull_traces[key]=nil end
+			end
+			state.check_units[u]=nil
 			state.manual_focus[u] = focus and {target=focus, until_at=now+8} or nil
 			state.reserved[u] = nil
 			if state.exits[u] then
@@ -3544,6 +4057,7 @@ function script.OnDraw()
 end
 
 function script.OnGameEnd()
+	flush_history()
 	H.clear_binds_panel_status()
 	H.sync_forge_bind(nil)
 	reset_state()
